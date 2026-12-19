@@ -1,19 +1,23 @@
-# Root v0.8.0
+# Root v0.9.0
 
 **A persistent engineering environment for AI agents.**
 
-Unreleased work on 0.8.0 is not a public launch. See the [changelog](CHANGELOG.md).
-
-Unreleased MCP work queues install and rollback until `root approval approve`, fails closed on an invalid policy file, and treats the same-user token as a local trust boundary. See [CHANGELOG.md](CHANGELOG.md) and [MCP security](Docs/MCP/SECURITY.md).
-
 Start in Codex. Continue in Claude. Pick it up tomorrow. The work stays where you left it.
 
-Root installs developer tools from a `Rootfile`, pins them in `root.lock`, and keeps the work so another agent can resume. v0.8 adds an internal evaluation foundation; the v0.7 MCP interface for connectors, events, and fixtures is unchanged.
+Root installs developer tools from a `Rootfile`, pins them in `root.lock`, and keeps the work so another agent can resume. v0.9 changes the local MCP tool names, adds agent onboarding, and queues install and rollback until `root approval approve`.
 
 [![CI](https://github.com/BoringInfraCo/Root/actions/workflows/ci.yml/badge.svg)](https://github.com/BoringInfraCo/Root/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 [Docs](Docs/) · [Changelog](CHANGELOG.md) · [Smoke tests](Docs/Release/) · [MCP security](Docs/MCP/SECURITY.md)
+
+## What v0.9.0 Changed
+
+- **MCP tools.** Built-in tools are `get_workspace`, `get_goal`, `list_records`, `record_decision`, `set_goal`, `record_finding`, `record_artifact`, `create_checkpoint`, `get_resume`, `get_handoff`, `get_environment`, `plan_package`, `verify_package`, `request_install`, `request_rollback`, and `get_agent`. The v0.8.0 dotted names are gone.
+- **Approvals.** `request_install` and `request_rollback` only queue. `root approval approve` executes the install or rollback.
+- **Onboarding.** `root init`, `root agent list`, `root setup --detect-agent`, and `root connect`. `root init` creates the workspace. The installer can install to `~/.local/bin` without sudo.
+- **Policy.** A missing `$ROOT_DIR/mcp.toml` still allows every capability. An unreadable file, bad TOML, or an unknown key denies every capability.
+- **Compatibility.** v0.8.0 MCP clients that call names such as `workspace.status` or `work.record_decision` must use the new tool names. `root init --install-nix` is no longer a flag; Nix setup stays on the installer and `root doctor`.
 
 ## What v0.8.0 Changed
 
@@ -74,7 +78,7 @@ root setup --detect-agent --apply
 root connect
 ```
 
-Every command accepts `--json`. `root --help` lists the rest. v0.4 through v0.8 are in [CHANGELOG.md](CHANGELOG.md).
+Every command accepts `--json`. `root --help` lists the rest. v0.4 through v0.9 are in [CHANGELOG.md](CHANGELOG.md).
 
 ## v0.7
 
@@ -92,14 +96,14 @@ Every command accepts `--json`. `root --help` lists the rest. v0.4 through v0.8 
 | Post-install verify | yes | no | no | no |
 | No Nix to learn | yes | yes | yes | no |
 
-## Limitations (v0.8.0)
+## Limitations (v0.9.0)
 
-- `root import brew` is experimental and outside the v0.8.0 public surface.
+- `root import brew` is experimental and outside the v0.9.0 public surface.
 - Curated catalog, 42 tools. Arbitrary packages are rejected.
 - Codex 0.150.1, OpenCode 1.18.27, and Claude Code 2.1.260 exactly.
 - No cloud account. Checkpoint sync is a folder of ciphertext.
 - Connector network and filesystem grants stay `none`.
-- `root-eval` is internal and **not part of the v0.8.0 public surface**; it has no CLI command.
+- `root-eval` is internal and **not part of the v0.9.0 public surface**; it has no CLI command.
 - Its feasibility verdict remains **DEFERRED**; no effectiveness claim is made.
 - Trial isolation is process/env-level, not OS-level.
 

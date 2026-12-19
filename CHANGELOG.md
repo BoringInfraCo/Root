@@ -5,9 +5,9 @@ All notable changes to Root are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-19
 
-Unreleased work on 0.8.0. This is not a public launch. The workspace version stays 0.8.0.
+v0.9.0 changes the local MCP tool names, adds agent onboarding commands, and queues MCP install and rollback until `root approval approve`. The lock schema remains package-only emit 2 / max supported 3. v0.8.0 MCP clients that call the old dotted tool names need to switch to the names below.
 
 ### Added
 
