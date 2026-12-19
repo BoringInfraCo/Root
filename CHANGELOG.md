@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Unreleased work on 0.8.0. This is not a public launch. The workspace version stays 0.8.0.
+
+### Added
+
+- **MCP protocol negotiation.** Handshake revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` are accepted. An unknown `initialize` version counter-offers `2025-11-25`. `2026-07-28` is accepted as the per-request revision, not rejected. `server/discover` is available. Legacy tool calls before `initialize` are rejected.
+- **Read-only agent tools.** `get_agent` takes `part` `instructions` or `capabilities` and is read-only. `root agent protocol` prints the Safe Install Protocol.
+- **Comparison plan.** `root-eval` provides `v09_comparison_plan` for conditions `bare`, `instructions`, `root`, and `simulated`, with a default of 50 repetitions. Sprint 004 adds an offline simulated-only validation. It does not run live Codex, Claude, or OpenCode sessions and does not claim a statistical result. root-eval's feasibility verdict is deferred, and the simulated validation is not an effectiveness claim.
+- **Onboarding.** `root init`, `root agent list`, `root setup --detect-agent` (dry run unless `--apply`), and `root connect`. OpenCode is detected with Codex and Claude. Registration is idempotent and refuses to hide `opencode.jsonc`. The installer can install to `~/.local/bin` without sudo, and accepts `--prefix` and `--system`.
+- **Work tools and environment intents.** `set_goal` and `record_artifact` record work. `record_artifact` records a path. `plan_package` and `verify_package` do not mutate. `request_install` and `request_rollback` only queue a human approval. Only `root approval approve` executes that intent. Handoff includes the current goal and artifact references.
+
+### Security
+
+- **Emergency fix already in the tree.** Invalid policy fails closed. Session initialization is enforced for legacy tool calls.
+- **Fail-closed `mcp.toml`.** The policy file is `$ROOT_DIR/mcp.toml`. A missing file allows every capability. An unreadable file, unparseable TOML, or an unknown key denies every capability.
+- **Connector read deny.** Connector read tools honor `read = "deny"` and return a policy error before the rate limit, the approval queue, or a child process. Write and destructive connector tools still queue.
+- **Rollback retry.** A rollback retry binds the snapshot id captured at approval and restores that snapshot again.
+- **Environment intent status.** Environment intent status is `pending`, `approved`, `denied`, or `executed`.
+- **Nix profile path.** The Nix profile stays `$HOME/.root/profiles/default` and does not follow `ROOT_DIR`. Work state, policy, the bearer token, and the socket follow `ROOT_DIR`. `root approval approve` can change that profile even when `ROOT_DIR` is a temp directory.
+- **Shared rollback target.** `request_rollback` and `root rollback --last` restore the newest shared profile snapshot. Two sessions sharing `$HOME/.root` can undo each other.
+- **Same-user token.** The MCP bearer token is a same-user trust boundary. A process that can read `$ROOT_DIR/rootd.token` and the socket is the user. This is not a sandbox.
+- **Fixture connectors.** `email.local`, `messages.local`, `computer.browser`, and `finance.local` are fixtures. They are not live Gmail, SMS, a desktop browser, or payments.
+- **root-eval.** root-eval remains deferred and is not a product claim.
+
 ## [0.8.0] - 2026-10-19
 
 v0.8.0 adds the internal evaluation foundation (`root-eval`) and records its first real-model feasibility run. **No `root` CLI command changed; `root-eval` is not wired into the CLI.** The feasibility verdict remains **DEFERRED** — no effectiveness claim is made. The lock schema remains package-only emit 2 / max supported 3.

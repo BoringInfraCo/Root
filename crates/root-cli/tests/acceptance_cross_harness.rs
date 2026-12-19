@@ -458,7 +458,7 @@ fn claude_to_codex_twelve_step_acceptance() {
     {
         let mut mcp = Mcp::start(&env.a, "claude");
         for statement in claude_decisions {
-            let result = mcp.call("work.record_decision", json!({ "statement": statement }));
+            let result = mcp.call("record_decision", json!({ "statement": statement }));
             let provenance = result
                 .pointer("/structuredContent/decision/provenance_id")
                 .and_then(Value::as_str)
@@ -466,7 +466,7 @@ fn claude_to_codex_twelve_step_acceptance() {
             claude_provenance.push(provenance.to_string());
         }
         let finding = mcp.call(
-            "work.record_finding",
+            "record_finding",
             json!({ "statement": "Refresh-token test is green", "evidence_ref": claude_evidence }),
         );
         assert_eq!(
@@ -474,7 +474,7 @@ fn claude_to_codex_twelve_step_acceptance() {
             Some(&json!(claude_evidence))
         );
         // list_* round-trip over the same surface.
-        let list = mcp.call("work.list_decisions", json!({}));
+        let list = mcp.call("list_records", json!({ "kind": "decisions" }));
         assert_eq!(
             list["structuredContent"]["decisions"]
                 .as_array()
@@ -683,18 +683,18 @@ fn claude_to_codex_twelve_step_acceptance() {
     {
         let mut mcp = Mcp::start(&env.b, "codex");
         mcp.call(
-            "work.record_decision",
+            "record_decision",
             json!({ "statement": "Codex added the refresh handler to the PKCE route" }),
         );
         mcp.call(
-            "work.record_finding",
+            "record_finding",
             json!({
                 "statement": "Refresh handler passes the integration test",
                 "evidence_ref": "cargo test integration",
             }),
         );
         let checkpoint = mcp.call(
-            "continuity.checkpoint",
+            "create_checkpoint",
             json!({ "message": "Codex continuation checkpoint" }),
         );
         let checkpoint_two = checkpoint

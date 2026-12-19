@@ -96,6 +96,13 @@
 //!   only — no host `PATH`; a record that names `sh` gets the trial-local
 //!   staged shell).
 //!
+//! Sprint 001 adds [`v09_comparison_plan`]: a pure function of task ids,
+//! repetitions, and a seed that orders the four v0.9 study conditions
+//! (`bare`, `instructions`, `root`, `simulated`) through [`generate_schedule`].
+//! Sprint 004 adds [`run_v09_simulated_validation`], which executes only the
+//! `simulated` slots from that plan and reports the live conditions as not
+//! executed.
+//!
 //! The store takes an explicit evals root; nothing in this crate touches the
 //! Root directory.
 //!
@@ -204,6 +211,7 @@ mod supervisor;
 mod taxonomy;
 mod trial;
 mod trial_env;
+mod v09_plan;
 mod validate;
 mod verifier;
 
@@ -326,6 +334,11 @@ pub use trial_env::{
     MODELS_FILE_MODE, PREWARM_CONFIG_TEMPLATE_DIR, PREWARM_MODELS_DIR, PREWARM_MODELS_FILE,
     PREWARM_NPM_CACHE_DIR, PREWARM_RG_DIR, PREWARM_RG_FILE, PROJECT_CONFIG_DIR_RELATIVE,
     RG_FILE_MODE, VERIFIER_BIN_DIR_NAME,
+};
+/// Sprint 001 scaffold and Sprint 004 offline simulated validation.
+pub use v09_plan::{
+    run_v09_simulated_validation, v09_comparison_plan, V09ComparisonPlan, V09SimulatedValidation,
+    V09TrialSlot, V09_CONDITIONS, V09_DEFAULT_REPETITIONS,
 };
 pub use validate::{is_contained_relative_path, is_relative_glob, is_task_identifier};
 pub use verifier::{

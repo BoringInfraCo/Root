@@ -1,7 +1,8 @@
 //! Local capability policy for the MCP interface.
 //!
 //! Policy is enforced server-side. An absent configuration grants every
-//! capability; an explicit `deny` removes one.
+//! capability. A file that cannot be read or parsed denies every capability.
+//! An explicit `deny` removes one.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,15 +46,28 @@ impl Policy {
         }
     }
 
+    fn deny_all(source: &str) -> Self {
+        Self {
+            read: false,
+            record: false,
+            checkpoint: false,
+            environment_verify: false,
+            source: source.to_string(),
+        }
+    }
+
     pub fn load_at(root_dir: &Path) -> Self {
         let path = root_dir.join("mcp.toml");
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
-            Err(_) => return Self::default_allow(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::default_allow();
+            }
+            Err(_) => return Self::deny_all("invalid"),
         };
         let config = match toml::from_str::<McpFile>(&content) {
             Ok(config) => config,
-            Err(_) => return Self::default_allow(),
+            Err(_) => return Self::deny_all("invalid"),
         };
         let mut policy = Self::default_allow();
         policy.source = "configured".to_string();
@@ -107,17 +121,27 @@ fn label(allowed: bool) -> String {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct McpFile {
     #[serde(default)]
     capabilities: CapabilityConfig,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct CapabilityConfig {
     read: Option<String>,
     record: Option<String>,
     checkpoint: Option<String>,
     environment_verify: Option<String>,
+}
+
+/// Serialize tests that swap `ROOT_DIR`. Each module used to keep its own mutex,
+/// so those tests raced and wrote into each other's temp directories.
+#[cfg(test)]
+pub(crate) fn lock_test_root_dir() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// Resolve the Root state directory, honoring `ROOT_DIR` for isolation.
@@ -164,6 +188,52 @@ mod tests {
         assert!(!policy.allowed(CAP_RECORD));
         assert!(policy.allowed(CAP_CHECKPOINT));
         assert_eq!(policy.source(), "configured");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_policy_file_denies_every_capability() {
+        let dir = temp("invalid");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mcp.toml"), "this is not toml [[[").unwrap();
+        let policy = Policy::load_at(&dir);
+        assert!(!policy.allowed(CAP_READ));
+        assert!(!policy.allowed(CAP_RECORD));
+        assert!(!policy.allowed(CAP_CHECKPOINT));
+        assert!(!policy.allowed(CAP_ENVIRONMENT_VERIFY));
+        assert_eq!(policy.source(), "invalid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_policy_file_denies_every_capability() {
+        let dir = temp("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(dir.join("mcp.toml")).unwrap();
+        let policy = Policy::load_at(&dir);
+        assert!(!policy.allowed(CAP_READ));
+        assert!(!policy.allowed(CAP_RECORD));
+        assert!(!policy.allowed(CAP_CHECKPOINT));
+        assert!(!policy.allowed(CAP_ENVIRONMENT_VERIFY));
+        assert_eq!(policy.source(), "invalid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_policy_field_denies_every_capability() {
+        let dir = temp("unknown");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mcp.toml"),
+            "[capabilities]\nread = \"allow\"\nrecrod = \"deny\"\n",
+        )
+        .unwrap();
+        let policy = Policy::load_at(&dir);
+        assert!(!policy.allowed(CAP_READ));
+        assert!(!policy.allowed(CAP_RECORD));
+        assert!(!policy.allowed(CAP_CHECKPOINT));
+        assert!(!policy.allowed(CAP_ENVIRONMENT_VERIFY));
+        assert_eq!(policy.source(), "invalid");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

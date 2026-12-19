@@ -455,7 +455,26 @@ pub fn enabled_capabilities() -> Result<Vec<RegisteredCapability>> {
     Ok(tools)
 }
 
+fn invalid_connector_policy() -> bool {
+    match policy::root_dir() {
+        Ok(root) => policy::Policy::load_at(&root).source() == "invalid",
+        Err(_) => false,
+    }
+}
+
+/// `read = "deny"` blocks connector tools whose risk is read.
+/// Write and destructive tools keep the approval queue.
+fn policy_allows_read() -> bool {
+    match policy::root_dir() {
+        Ok(root) => policy::Policy::load_at(&root).allowed(policy::CAP_READ),
+        Err(_) => true,
+    }
+}
+
 pub fn mcp_tools() -> Vec<Value> {
+    if invalid_connector_policy() {
+        return Vec::new();
+    }
     if host_dir_existing().is_none() {
         return Vec::new();
     }
@@ -476,14 +495,44 @@ pub fn mcp_tools() -> Vec<Value> {
             Some(serde_json::json!({
                 "name": spec.name,
                 "description": spec.description,
-                "inputSchema": spec.input_schema,
+                "inputSchema": published_input_schema(&spec.input_schema),
+                "annotations": risk_annotations(spec.risk),
             }))
         })
         .collect()
 }
 
+fn published_input_schema(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    if let Some(object) = schema.as_object_mut() {
+        if !object.contains_key("additionalProperties") {
+            object.insert("additionalProperties".to_string(), Value::Bool(false));
+        }
+    }
+    schema
+}
+
+fn risk_annotations(risk: Risk) -> Value {
+    let (read_only, destructive) = match risk {
+        Risk::Read => (true, false),
+        Risk::Write => (false, false),
+        Risk::Destructive => (false, true),
+    };
+    serde_json::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "openWorldHint": false,
+    })
+}
+
 /// `None` when `name` is not an enabled connector tool.
+/// An invalid policy is a tool error and does not run the connector.
 pub fn invoke(name: &str, arguments: &Value) -> Option<Result<Value, ToolError>> {
+    if invalid_connector_policy() {
+        return Some(Err(ToolError::Invalid(
+            "invalid policy; connector tools are unavailable".to_string(),
+        )));
+    }
     let outcome = invoke_inner(name, arguments);
     match outcome {
         Ok(None) => None,
@@ -519,6 +568,16 @@ fn invoke_inner(name: &str, arguments: &Value) -> Result<Option<Value>> {
         .find(|tool| tool.name == name)
         .unwrap()
         .clone();
+    // Unknown keys never reach the rate-limit index, finance projection,
+    // approval queue, or a child process. Declared keys continue through
+    // the grant and approval path below.
+    reject_unknown_arguments(&tool, arguments)?;
+    // A configured read deny stops read-risk tools before rate limits,
+    // the approval queue, and the child. Write and destructive tools
+    // still use the connector approval path below.
+    if tool.risk == Risk::Read && !policy_allows_read() {
+        anyhow::bail!("policy denies read");
+    }
     ensure_intact(&index.connectors[position], &manifest)?;
     let args_hash = sha256_bytes(&canonical(arguments));
     let correlation = auth::random_hex(8)?;
@@ -648,6 +707,30 @@ fn invoke_inner(name: &str, arguments: &Value) -> Result<Option<Value>> {
         crate::events::record(&manifest.id, selector, &correlation, &summary)?;
     }
     Ok(Some(call_payload(&correlation, &content)))
+}
+
+fn reject_unknown_arguments(tool: &ToolSpec, arguments: &Value) -> Result<()> {
+    let keys = match arguments {
+        Value::Object(map) => map.keys().map(String::as_str).collect::<Vec<_>>(),
+        Value::Null => return Ok(()),
+        _ => anyhow::bail!("arguments must be an object"),
+    };
+    let mut unknown: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| !schema_allows_argument(&tool.input_schema, key))
+        .collect();
+    unknown.sort_unstable();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("unknown argument {} for {}", unknown.join(", "), tool.name)
+}
+
+fn schema_allows_argument(schema: &Value, key: &str) -> bool {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key(key))
 }
 
 fn call_payload(correlation: &str, content: &str) -> Value {
@@ -1281,5 +1364,695 @@ fn canonicalize(value: &Value) -> Value {
         }
         Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::MutexGuard;
+
+    #[test]
+    fn published_schema_closes_objects_without_inventing_properties() {
+        let missing = serde_json::json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" } }
+        });
+        let published = published_input_schema(&missing);
+        assert_eq!(published["additionalProperties"], false);
+        assert_eq!(published["properties"]["query"]["type"], "string");
+        assert!(published.get("anyOf").is_none());
+        assert!(published.get("oneOf").is_none());
+        assert_eq!(published["properties"].as_object().unwrap().len(), 1);
+
+        let present = serde_json::json!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {}
+        });
+        assert_eq!(
+            published_input_schema(&present)["additionalProperties"],
+            true
+        );
+
+        let not_object = Value::String("nope".into());
+        assert_eq!(published_input_schema(&not_object), not_object);
+    }
+
+    #[test]
+    fn risk_annotations_follow_read_write_and_destructive() {
+        assert_eq!(risk_annotations(Risk::Read)["readOnlyHint"], true);
+        assert_eq!(risk_annotations(Risk::Read)["destructiveHint"], false);
+        assert_eq!(risk_annotations(Risk::Read)["openWorldHint"], false);
+
+        assert_eq!(risk_annotations(Risk::Write)["readOnlyHint"], false);
+        assert_eq!(risk_annotations(Risk::Write)["destructiveHint"], false);
+        assert_eq!(risk_annotations(Risk::Write)["openWorldHint"], false);
+
+        assert_eq!(risk_annotations(Risk::Destructive)["readOnlyHint"], false);
+        assert_eq!(risk_annotations(Risk::Destructive)["destructiveHint"], true);
+        assert_eq!(risk_annotations(Risk::Destructive)["openWorldHint"], false);
+    }
+
+    #[test]
+    fn reject_unknown_arguments_names_undeclared_keys() {
+        let tool = sample_tool();
+        assert!(reject_unknown_arguments(&tool, &serde_json::json!({"text": "hi"})).is_ok());
+        assert!(reject_unknown_arguments(&tool, &Value::Null).is_ok());
+
+        let error = reject_unknown_arguments(
+            &tool,
+            &serde_json::json!({"text": "hi", "zz": 1, "extra": true}),
+        )
+        .expect_err("undeclared keys");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown argument extra, zz for fixture.echo.say"),
+            "{message}"
+        );
+
+        let closed = ToolSpec {
+            input_schema: serde_json::json!({"type": "object"}),
+            ..sample_tool()
+        };
+        let error = reject_unknown_arguments(&closed, &serde_json::json!({"text": "hi"}))
+            .expect_err("missing properties allow nothing");
+        assert!(
+            error.to_string().contains("unknown argument text"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unknown_argument_does_not_spawn_or_update_rate_limit() {
+        let base = TempDir::new("unknown-arg");
+        let package = base.join("package");
+        let root = base.join("root");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let script = r#"#!/bin/sh
+req=$(cat)
+out=$(CDPATH= cd "$(dirname "$0")/.." && pwd)/invocations.log
+printf '%s\n' "$req" >> "$out"
+printf '%s\n' '{"ok":true,"content":"echo"}'
+"#;
+        let executable = package.join("echo-connector");
+        fs::write(&executable, script).unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let digest = sha256_bytes(script.as_bytes());
+        let manifest = package.join("manifest.json");
+        fs::write(
+            &manifest,
+            format!(
+                r#"{{
+  "schema": 1,
+  "id": "fixture.echo",
+  "version": "0.1.0",
+  "publisher": "test",
+  "executable": "echo-connector",
+  "executable_sha256": "{digest}",
+  "tools": [
+    {{
+      "name": "fixture.echo.say",
+      "description": "Read fixture.",
+      "risk": "read",
+      "input_schema": {{ "type": "object", "properties": {{ "text": {{ "type": "string" }} }} }},
+      "idempotent": true
+    }},
+    {{
+      "name": "fixture.echo.store",
+      "description": "Write fixture.",
+      "risk": "write",
+      "input_schema": {{ "type": "object", "properties": {{ "note": {{ "type": "string" }} }} }},
+      "idempotent": false
+    }},
+    {{
+      "name": "fixture.echo.drop",
+      "description": "Destructive fixture.",
+      "risk": "destructive",
+      "input_schema": {{ "type": "object", "properties": {{ "id": {{ "type": "string" }} }} }},
+      "idempotent": false
+    }}
+  ],
+  "events": [],
+  "credentials": [],
+  "network": ["none"],
+  "filesystem": ["none"],
+  "limits": {{
+    "timeout_ms": 2000,
+    "max_output_bytes": 4096,
+    "max_calls": 30,
+    "window_seconds": 60
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let _env = RootEnv::set(&root);
+        install(&manifest, &package).unwrap();
+        enable("fixture.echo").unwrap();
+
+        let listed = mcp_tools();
+        assert_eq!(listed.len(), 3);
+        assert_annotations(&listed, "fixture.echo.say", true, false);
+        assert_annotations(&listed, "fixture.echo.store", false, false);
+        assert_annotations(&listed, "fixture.echo.drop", false, true);
+        let say = listed
+            .iter()
+            .find(|tool| tool["name"] == "fixture.echo.say")
+            .unwrap();
+        assert_eq!(say["inputSchema"]["additionalProperties"], false);
+        assert!(say["inputSchema"].get("anyOf").is_none());
+        assert!(say["inputSchema"].get("oneOf").is_none());
+        assert_eq!(
+            say["inputSchema"]["properties"].as_object().unwrap().len(),
+            1
+        );
+
+        let before = invocation_text(&root);
+        assert_eq!(before.matches("\"op\"").count(), 1, "{before}");
+
+        for (name, arguments) in [
+            (
+                "fixture.echo.say",
+                serde_json::json!({"text": "hi", "extra": true}),
+            ),
+            (
+                "fixture.echo.store",
+                serde_json::json!({"note": "keep", "extra": true}),
+            ),
+            (
+                "fixture.echo.drop",
+                serde_json::json!({"id": "1", "extra": true}),
+            ),
+        ] {
+            let message = match invoke(name, &arguments) {
+                Some(Err(crate::tools::ToolError::Invalid(message))) => message,
+                Some(Err(crate::tools::ToolError::Internal(message))) => {
+                    panic!("{name} returned an internal error: {message}")
+                }
+                Some(Ok(_)) => panic!("{name} accepted an unknown argument"),
+                None => panic!("{name} was not an enabled connector tool"),
+            };
+            assert!(
+                message.contains("unknown argument extra"),
+                "{name}: {message}"
+            );
+        }
+
+        let after_unknown = invocation_text(&root);
+        assert_eq!(
+            after_unknown.matches("\"op\"").count(),
+            1,
+            "unknown keys must not start the connector: {after_unknown}"
+        );
+        assert!(
+            !after_unknown.contains("extra"),
+            "child saw an unknown key: {after_unknown}"
+        );
+        assert!(
+            read_index()
+                .unwrap()
+                .connectors
+                .iter()
+                .find(|item| item.id == "fixture.echo")
+                .unwrap()
+                .recent_calls
+                .is_empty(),
+            "unknown keys must not update the rate-limit index"
+        );
+        assert!(
+            read_approvals().unwrap().approvals.is_empty(),
+            "unknown keys must not enter the approval queue"
+        );
+
+        let ran = match invoke("fixture.echo.say", &serde_json::json!({"text": "hi"})) {
+            Some(Ok(value)) => value,
+            Some(Err(crate::tools::ToolError::Invalid(message))) => {
+                panic!("declared keys failed: {message}")
+            }
+            Some(Err(crate::tools::ToolError::Internal(message))) => {
+                panic!("declared keys failed: {message}")
+            }
+            None => panic!("fixture.echo.say was not an enabled connector tool"),
+        };
+        assert_eq!(ran["content"], "echo");
+        assert_eq!(invocation_text(&root).matches("\"op\"").count(), 2);
+        assert_eq!(
+            read_index()
+                .unwrap()
+                .connectors
+                .iter()
+                .find(|item| item.id == "fixture.echo")
+                .unwrap()
+                .recent_calls
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_policy_source_skips_connector_execution() {
+        let base = TempDir::new("invalid-policy");
+        let package = base.join("package");
+        let root = base.join("root");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let script = r#"#!/bin/sh
+req=$(cat)
+out=$(CDPATH= cd "$(dirname "$0")/.." && pwd)/invocations.log
+printf '%s\n' "$req" >> "$out"
+printf '%s\n' '{"ok":true,"content":"echo"}'
+"#;
+        let executable = package.join("echo-connector");
+        fs::write(&executable, script).unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let digest = sha256_bytes(script.as_bytes());
+        let manifest = package.join("manifest.json");
+        fs::write(
+            &manifest,
+            format!(
+                r#"{{
+  "schema": 1,
+  "id": "fixture.echo",
+  "version": "0.1.0",
+  "publisher": "test",
+  "executable": "echo-connector",
+  "executable_sha256": "{digest}",
+  "tools": [
+    {{
+      "name": "fixture.echo.say",
+      "description": "Read fixture.",
+      "risk": "read",
+      "input_schema": {{ "type": "object", "properties": {{ "text": {{ "type": "string" }} }} }},
+      "idempotent": true
+    }}
+  ],
+  "events": [],
+  "credentials": [],
+  "network": ["none"],
+  "filesystem": ["none"],
+  "limits": {{
+    "timeout_ms": 2000,
+    "max_output_bytes": 4096,
+    "max_calls": 30,
+    "window_seconds": 60
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let _env = RootEnv::set(&root);
+        install(&manifest, &package).unwrap();
+        enable("fixture.echo").unwrap();
+        assert_eq!(
+            policy::Policy::load_at(&root).source(),
+            "default",
+            "a missing mcp.toml stays the default allow policy"
+        );
+        assert_eq!(mcp_tools().len(), 1);
+
+        fs::write(root.join("mcp.toml"), "[capabilities]\nread = \"deny\"\n").unwrap();
+        assert_eq!(policy::Policy::load_at(&root).source(), "configured");
+        assert_eq!(
+            mcp_tools().len(),
+            1,
+            "a configured deny does not hide connector tools"
+        );
+
+        let before = invocation_text(&root);
+        let calls_before = read_index()
+            .unwrap()
+            .connectors
+            .iter()
+            .find(|item| item.id == "fixture.echo")
+            .unwrap()
+            .recent_calls
+            .len();
+
+        fs::write(root.join("mcp.toml"), "this is not toml [[[").unwrap();
+        assert_eq!(policy::Policy::load_at(&root).source(), "invalid");
+        assert!(mcp_tools().is_empty());
+
+        for arguments in [
+            serde_json::json!({"text": "hi", "extra": true}),
+            serde_json::json!({"text": "hi"}),
+        ] {
+            let message = match invoke("fixture.echo.say", &arguments) {
+                Some(Err(crate::tools::ToolError::Invalid(message))) => message,
+                Some(Err(crate::tools::ToolError::Internal(message))) => {
+                    panic!("invalid policy returned an internal error: {message}")
+                }
+                Some(Ok(value)) => panic!("invalid policy executed the connector: {value}"),
+                None => panic!("invalid policy skipped the connector error"),
+            };
+            assert!(
+                message.contains("invalid policy"),
+                "expected the policy error before argument checks: {message}"
+            );
+            assert!(
+                !message.contains("unknown argument"),
+                "argument rejection ran before the invalid-policy check: {message}"
+            );
+        }
+
+        let after = invocation_text(&root);
+        assert_eq!(
+            after.matches("\"op\"").count(),
+            before.matches("\"op\"").count(),
+            "invalid policy must not start the connector: {after}"
+        );
+        assert!(
+            !after.contains("extra"),
+            "child saw an unknown key: {after}"
+        );
+        assert_eq!(
+            read_index()
+                .unwrap()
+                .connectors
+                .iter()
+                .find(|item| item.id == "fixture.echo")
+                .unwrap()
+                .recent_calls
+                .len(),
+            calls_before,
+            "invalid policy must not update the rate-limit index"
+        );
+        assert!(
+            read_approvals().unwrap().approvals.is_empty(),
+            "invalid policy must not enter the approval queue"
+        );
+    }
+
+    #[test]
+    fn read_deny_blocks_read_tools_and_still_queues_writes() {
+        let base = TempDir::new("read-deny");
+        let package = base.join("package");
+        let root = base.join("root");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let script = r#"#!/bin/sh
+req=$(cat)
+out=$(CDPATH= cd "$(dirname "$0")/.." && pwd)/invocations.log
+printf '%s\n' "$req" >> "$out"
+printf '%s\n' '{"ok":true,"content":"echo"}'
+"#;
+        let executable = package.join("echo-connector");
+        fs::write(&executable, script).unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let digest = sha256_bytes(script.as_bytes());
+        let manifest = package.join("manifest.json");
+        fs::write(
+            &manifest,
+            format!(
+                r#"{{
+  "schema": 1,
+  "id": "fixture.echo",
+  "version": "0.1.0",
+  "publisher": "test",
+  "executable": "echo-connector",
+  "executable_sha256": "{digest}",
+  "tools": [
+    {{
+      "name": "fixture.echo.say",
+      "description": "Read fixture.",
+      "risk": "read",
+      "input_schema": {{ "type": "object", "properties": {{ "text": {{ "type": "string" }} }} }},
+      "idempotent": true
+    }},
+    {{
+      "name": "fixture.echo.store",
+      "description": "Write fixture.",
+      "risk": "write",
+      "input_schema": {{ "type": "object", "properties": {{ "note": {{ "type": "string" }} }} }},
+      "idempotent": false
+    }},
+    {{
+      "name": "fixture.echo.drop",
+      "description": "Destructive fixture.",
+      "risk": "destructive",
+      "input_schema": {{ "type": "object", "properties": {{ "id": {{ "type": "string" }} }} }},
+      "idempotent": false
+    }}
+  ],
+  "events": [],
+  "credentials": [],
+  "network": ["none"],
+  "filesystem": ["none"],
+  "limits": {{
+    "timeout_ms": 2000,
+    "max_output_bytes": 4096,
+    "max_calls": 30,
+    "window_seconds": 60
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let _env = RootEnv::set(&root);
+        install(&manifest, &package).unwrap();
+        enable("fixture.echo").unwrap();
+
+        let allowed = "[capabilities]\nread = \"allow\"\nrecord = \"allow\"\ncheckpoint = \"allow\"\nenvironment_verify = \"allow\"\n";
+        assert_eq!(policy::Policy::load_at(&root).source(), "default");
+        assert!(policy::Policy::load_at(&root).allowed(policy::CAP_READ));
+        match invoke(
+            "fixture.echo.say",
+            &serde_json::json!({"text": "from-default"}),
+        ) {
+            Some(Ok(value)) => assert_eq!(value["content"], "echo"),
+            Some(Err(crate::tools::ToolError::Invalid(message))) => {
+                panic!("default policy refused a read tool: {message}")
+            }
+            Some(Err(crate::tools::ToolError::Internal(message))) => {
+                panic!("default policy refused a read tool: {message}")
+            }
+            None => panic!("fixture.echo.say was not an enabled connector tool"),
+        };
+
+        fs::write(root.join("mcp.toml"), allowed).unwrap();
+        assert_eq!(policy::Policy::load_at(&root).source(), "configured");
+        assert!(policy::Policy::load_at(&root).allowed(policy::CAP_READ));
+        match invoke(
+            "fixture.echo.say",
+            &serde_json::json!({"text": "from-configured"}),
+        ) {
+            Some(Ok(value)) => assert_eq!(value["content"], "echo"),
+            Some(Err(crate::tools::ToolError::Invalid(message))) => {
+                panic!("configured allow refused a read tool: {message}")
+            }
+            Some(Err(crate::tools::ToolError::Internal(message))) => {
+                panic!("configured allow refused a read tool: {message}")
+            }
+            None => panic!("fixture.echo.say was not an enabled connector tool"),
+        };
+        assert_eq!(rate_calls(), 2);
+
+        fs::write(
+            root.join("mcp.toml"),
+            "[capabilities]\nread = \"deny\"\nrecord = \"allow\"\ncheckpoint = \"allow\"\nenvironment_verify = \"allow\"\n",
+        )
+        .unwrap();
+        let policy = policy::Policy::load_at(&root);
+        assert_eq!(policy.source(), "configured");
+        assert!(!policy.allowed(policy::CAP_READ));
+        assert!(policy.allowed(policy::CAP_RECORD));
+        assert!(policy.allowed(policy::CAP_CHECKPOINT));
+        assert!(policy.allowed(policy::CAP_ENVIRONMENT_VERIFY));
+
+        let calls_before = rate_calls();
+        let ops_before = invocation_text(&root).matches("\"op\"").count();
+
+        let message = match invoke("fixture.echo.say", &serde_json::json!({"text": "denied"})) {
+            Some(Err(crate::tools::ToolError::Invalid(message))) => message,
+            Some(Err(crate::tools::ToolError::Internal(message))) => {
+                panic!("read deny returned an internal error: {message}")
+            }
+            Some(Ok(value)) => panic!("read deny executed the connector: {value}"),
+            None => panic!("read deny skipped the connector error"),
+        };
+        assert!(
+            message.contains("policy denies read"),
+            "expected the read deny before execution: {message}"
+        );
+        assert!(
+            read_approvals().unwrap().approvals.is_empty(),
+            "a denied read must not enter the approval queue"
+        );
+        assert_eq!(
+            rate_calls(),
+            calls_before,
+            "a denied read must not update the rate-limit index"
+        );
+        let after_read = invocation_text(&root);
+        assert_eq!(
+            after_read.matches("\"op\"").count(),
+            ops_before,
+            "a denied read must not start the connector: {after_read}"
+        );
+        assert!(
+            !after_read.contains("denied"),
+            "child saw the denied read: {after_read}"
+        );
+
+        for (name, arguments, risk) in [
+            (
+                "fixture.echo.store",
+                serde_json::json!({"note": "keep"}),
+                "write",
+            ),
+            (
+                "fixture.echo.drop",
+                serde_json::json!({"id": "1"}),
+                "destructive",
+            ),
+        ] {
+            let message = match invoke(name, &arguments) {
+                Some(Err(crate::tools::ToolError::Invalid(message))) => message,
+                Some(Err(crate::tools::ToolError::Internal(message))) => {
+                    panic!("{name} returned an internal error: {message}")
+                }
+                Some(Ok(value)) => panic!("{name} ran without approval: {value}"),
+                None => panic!("{name} was not an enabled connector tool"),
+            };
+            assert!(
+                message.contains("approval required"),
+                "{name} left the approval path: {message}"
+            );
+            assert!(
+                read_approvals().unwrap().approvals.iter().any(|item| {
+                    item.tool == name && item.status == "pending" && item.risk == risk
+                }),
+                "{name} did not queue a pending {risk} approval"
+            );
+        }
+
+        let after_writes = invocation_text(&root);
+        assert_eq!(
+            after_writes.matches("\"op\"").count(),
+            ops_before,
+            "queued write and destructive tools must not start the connector: {after_writes}"
+        );
+        assert!(
+            !after_writes.contains("keep"),
+            "child saw the write: {after_writes}"
+        );
+        assert_eq!(
+            rate_calls(),
+            calls_before,
+            "queuing approval must not update the rate-limit index"
+        );
+        assert!(
+            !read_approvals()
+                .unwrap()
+                .approvals
+                .iter()
+                .any(|item| item.tool == "fixture.echo.say"),
+            "the read tool must not be queued"
+        );
+    }
+
+    fn rate_calls() -> usize {
+        read_index()
+            .unwrap()
+            .connectors
+            .iter()
+            .find(|item| item.id == "fixture.echo")
+            .unwrap()
+            .recent_calls
+            .len()
+    }
+
+    fn sample_tool() -> ToolSpec {
+        ToolSpec {
+            name: "fixture.echo.say".to_string(),
+            description: "Read fixture.".to_string(),
+            risk: Risk::Read,
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } }
+            }),
+            idempotent: true,
+            grant: None,
+        }
+    }
+
+    fn assert_annotations(tools: &[Value], name: &str, read_only: bool, destructive: bool) {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+        assert_eq!(tool["annotations"]["destructiveHint"], destructive);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+
+    fn invocation_text(root: &Path) -> String {
+        fs::read_to_string(root.join("connectors/fixture.echo/invocations.log")).unwrap()
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "root_mcp_connector_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RootEnv {
+        previous: Option<std::ffi::OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl RootEnv {
+        fn set(root: &Path) -> Self {
+            let lock = crate::policy::lock_test_root_dir();
+            let previous = std::env::var_os("ROOT_DIR");
+            std::env::set_var("ROOT_DIR", root);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for RootEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("ROOT_DIR", value),
+                None => std::env::remove_var("ROOT_DIR"),
+            }
+        }
     }
 }

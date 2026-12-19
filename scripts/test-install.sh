@@ -86,16 +86,17 @@ fi
 
 banner "non-interactive Nix prompt"
 
-# Simulate no /dev/tty by piping empty stdin — the script should
-# detect /dev/tty is not readable (or read fails) and default to "n"
-# Note: we only test that it doesn't hang. Full validation is manual.
-MISSING_NIX_OUT=$(echo "" | "$INSTALLER" 2>&1) || true
-if echo "$MISSING_NIX_OUT" | grep -q "Installation cancelled"; then
-    pass "non-interactive mode shows cancellation message"
+# Skip before invoking the installer when Nix is already installed.
+# Otherwise the script continues into a real download.
+if command -v nix >/dev/null 2>&1; then
+    pass "nix is available — skipping non-interactive test"
 else
-    # If nix IS available on this machine, this test is skipped
-    if command -v nix >/dev/null 2>&1; then
-        pass "nix is available — skipping non-interactive test"
+    # Simulate no /dev/tty by piping empty stdin — the script should
+    # detect /dev/tty is not readable (or read fails) and default to "n"
+    # Note: we only test that it doesn't hang. Full validation is manual.
+    MISSING_NIX_OUT=$(echo "" | "$INSTALLER" 2>&1) || true
+    if echo "$MISSING_NIX_OUT" | grep -q "Installation cancelled"; then
+        pass "non-interactive mode shows cancellation message"
     else
         fail "non-interactive mode did not show cancellation message"
     fi
@@ -139,6 +140,47 @@ case "$(uname -m)" in
         fi
         ;;
 esac
+
+# --- Prefix dry-run ---
+
+banner "prefix dry-run"
+
+HELP_OUT=$("$INSTALLER" --help 2>&1 || true)
+if echo "$HELP_OUT" | grep -q -- '--prefix' && echo "$HELP_OUT" | grep -q -- '--system'; then
+    pass "--help mentions --prefix and --system"
+else
+    fail "--help should mention --prefix and --system"
+fi
+
+PREFIX_DIR="${TMPDIR:-/tmp}/root-install-prefix-test-$$"
+if [ -e "$PREFIX_DIR" ]; then
+    fail "prefix test path already exists"
+else
+    PREFIX_RC=0
+    DRY_PREFIX=$("$INSTALLER" --dry-run --prefix "$PREFIX_DIR" 2>&1) || PREFIX_RC=$?
+    if [ "$PREFIX_RC" -eq 0 ] && echo "$DRY_PREFIX" | grep -F -q -- "$PREFIX_DIR"; then
+        pass "--prefix dry-run shows the prefix"
+    else
+        fail "--prefix dry-run should show the prefix"
+    fi
+    if echo "$DRY_PREFIX" | grep -i -q "sudo"; then
+        fail "--prefix dry-run mentions sudo"
+    else
+        pass "--prefix dry-run does not mention sudo"
+    fi
+    if [ -e "$PREFIX_DIR" ]; then
+        fail "--prefix dry-run created the directory"
+    else
+        pass "--prefix dry-run does not create the directory"
+    fi
+fi
+
+SYSTEM_OUT=$("$INSTALLER" --dry-run --system 2>&1 || true)
+if echo "$SYSTEM_OUT" | grep -F -q -- "/usr/local/bin/${BINARY_NAME:-root}" || echo "$SYSTEM_OUT" | grep -F -q -- "/usr/local/bin/root"; then
+    pass "--system dry-run uses /usr/local/bin"
+else
+    fail "--system dry-run should use /usr/local/bin"
+fi
 
 # --- Summary ---
 

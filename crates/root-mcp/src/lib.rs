@@ -9,6 +9,7 @@ pub mod auth;
 pub mod computer;
 pub mod connector;
 pub mod daemon;
+pub mod environment_intent;
 pub mod events;
 pub mod finance;
 pub mod http;
@@ -27,7 +28,7 @@ pub use registry::{
     RegisteredCapability,
 };
 pub use server::{
-    handle_line, handle_message, run_stdio, serve, status, McpStatusReport, McpWorkspaceSummary,
+    handle_line, handle_message, serve, status, McpStatusReport, McpWorkspaceSummary,
 };
 pub use session::ServerState;
 

@@ -2014,6 +2014,31 @@ pub fn history_with_limit(limit: Option<usize>) -> Result<HistoryOutput> {
 }
 
 pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
+    rollback_impl(adapter, None)
+}
+
+/// Restore the snapshot recorded when a rollback was approved.
+///
+/// A snapshot whose reason is `before rollback to {snapshot_id}` is created
+/// once. A later call reuses it and applies `snapshot_id` again.
+pub fn rollback_to(adapter: &impl NixAdapter, snapshot_id: &str) -> Result<RollbackReport> {
+    rollback_impl(adapter, Some(snapshot_id))
+}
+
+/// Snapshot id `rollback_last` would restore: the newest snapshot.
+pub fn rollback_target_id() -> Result<String> {
+    root_lockfile::init_root_dir()?;
+    refuse_unsupported_active_lock()?;
+    get_or_create_rootfile()?;
+    let snaps = list_snapshots()?;
+    snaps
+        .into_iter()
+        .next()
+        .map(|snap| snap.id)
+        .ok_or_else(|| anyhow::anyhow!("No snapshots available for rollback."))
+}
+
+fn rollback_impl(adapter: &impl NixAdapter, snapshot_id: Option<&str>) -> Result<RollbackReport> {
     root_lockfile::init_root_dir()?;
     refuse_unsupported_active_lock()?;
     get_or_create_rootfile()?;
@@ -2023,7 +2048,13 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
         return Err(anyhow::anyhow!("No snapshots available for rollback."));
     }
 
-    let last_snap = &snaps[0];
+    let target_id = match snapshot_id {
+        Some(id) => id.to_string(),
+        None => snaps[0].id.clone(),
+    };
+    let Some(last_snap) = snaps.iter().find(|snap| snap.id == target_id) else {
+        return Err(anyhow::anyhow!("Snapshot '{}' not found.", target_id));
+    };
     let current_lock = get_or_create_lock_v2()?;
     let target_lock = last_snap.restored_lock();
     root_lockfile::validate_store_paths(&target_lock).context(format!(
@@ -2064,11 +2095,14 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
         }
     }
 
-    // Step 2: Create a pre-rollback snapshot (for safety)
-    let pre_rollback_snap = root_snapshot::Snapshot::create_from_v2(
-        &format!("before rollback to {}", last_snap.id),
-        &current_lock,
-    )?;
+    // Step 2: Create one pre-rollback snapshot. A retry for this id reuses it.
+    let pre_rollback_reason = format!("before rollback to {}", last_snap.id);
+    let pre_rollback_snap_id =
+        if let Some(existing) = snaps.iter().find(|snap| snap.reason == pre_rollback_reason) {
+            existing.id.clone()
+        } else {
+            root_snapshot::Snapshot::create_from_v2(&pre_rollback_reason, &current_lock)?.id
+        };
 
     // Step 3: Execute Nix profile changes FIRST
     for pkg in &packages_to_remove {
@@ -2078,7 +2112,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
                 events::RootEventStatus::Failed,
                 "root rollback --last",
                 None,
-                Some(pre_rollback_snap.id.clone()),
+                Some(pre_rollback_snap_id.clone()),
                 Some(last_snap.id.clone()),
                 Some(format!("Failed to remove package '{}': {}", pkg, e)),
             );
@@ -2100,7 +2134,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
                 events::RootEventStatus::Failed,
                 "root rollback --last",
                 None,
-                Some(pre_rollback_snap.id.clone()),
+                Some(pre_rollback_snap_id.clone()),
                 Some(last_snap.id.clone()),
                 Some(format!("Failed to check generation: {}", e)),
             );
@@ -2117,7 +2151,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
                 events::RootEventStatus::Failed,
                 "root rollback --last",
                 None,
-                Some(pre_rollback_snap.id.clone()),
+                Some(pre_rollback_snap_id.clone()),
                 Some(last_snap.id.clone()),
                 Some(format!("Failed to install package '{}': {}", pkg, e)),
             );
@@ -2131,7 +2165,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
                 events::RootEventStatus::Failed,
                 "root rollback --last",
                 None,
-                Some(pre_rollback_snap.id.clone()),
+                Some(pre_rollback_snap_id.clone()),
                 Some(last_snap.id.clone()),
                 Some(format!("Rollback verification failed for '{}': {}", pkg, e)),
             );
@@ -2158,7 +2192,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
                 events::RootEventStatus::Failed,
                 "root rollback --last",
                 None,
-                Some(pre_rollback_snap.id.clone()),
+                Some(pre_rollback_snap_id.clone()),
                 Some(last_snap.id.clone()),
                 Some(format!("Rollback validation failed for '{}': {}", pkg, e)),
             );
@@ -2187,7 +2221,7 @@ pub fn rollback_last(adapter: &impl NixAdapter) -> Result<RollbackReport> {
         events::RootEventStatus::Completed,
         "root rollback --last",
         None,
-        Some(pre_rollback_snap.id.clone()),
+        Some(pre_rollback_snap_id.clone()),
         Some(last_snap.id.clone()),
         Some(format!(
             "Removed: {}. Restored: {}.",
@@ -3991,6 +4025,65 @@ mod tests {
             .packages
             .iter()
             .any(|package| package.name == "ffmpeg"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rollback_to_reapplies_the_recorded_snapshot() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let tmp = test_tmp_dir("rollback_retry");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("ROOT_DIR", &tmp);
+        let _ = root_lockfile::init_root_dir();
+        let adapter = MockNixAdapter::new(true);
+
+        install(&adapter, "ffmpeg").unwrap();
+        let target = history().unwrap().snapshots[0].id.clone();
+        assert_eq!(
+            history().unwrap().snapshots[0].reason,
+            "before install ffmpeg"
+        );
+        assert_eq!(rollback_target_id().unwrap(), target);
+
+        let first = rollback_last(&adapter).unwrap();
+        assert_eq!(first.from_snapshot, target);
+        assert!(first
+            .packages_removed
+            .iter()
+            .any(|package| package == "ffmpeg"));
+        assert!(!get_or_create_rootfile()
+            .unwrap()
+            .packages
+            .contains_key("ffmpeg"));
+        let reason = format!("before rollback to {target}");
+        assert_eq!(
+            history()
+                .unwrap()
+                .snapshots
+                .iter()
+                .filter(|snapshot| snapshot.reason == reason)
+                .count(),
+            1
+        );
+
+        let second = rollback_to(&adapter, &target).unwrap();
+        assert_eq!(second.from_snapshot, target);
+        assert!(second.packages_removed.is_empty());
+        assert!(second.packages_restored.is_empty());
+        assert!(!get_or_create_rootfile()
+            .unwrap()
+            .packages
+            .contains_key("ffmpeg"));
+        assert_eq!(
+            history()
+                .unwrap()
+                .snapshots
+                .iter()
+                .filter(|snapshot| snapshot.reason == reason)
+                .count(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

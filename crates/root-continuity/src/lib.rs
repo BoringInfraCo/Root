@@ -25,7 +25,7 @@ pub use checkpoint::{
 pub use drift::DriftReport;
 pub use environment::EnvironmentState;
 pub use git::GitState;
-pub use handoff::{handoff, render_handoff, HandoffCheckpoint, HandoffReport};
+pub use handoff::{handoff, render_handoff, render_resume, HandoffCheckpoint, HandoffReport};
 pub use recover::{
     build_recover, recover, render_recover, RecoverCheckpoint, RecoverReport, RecoverRepository,
     RecoverWorkState, RecoverWorkspace, NOT_RECOVERABLE,

@@ -43,11 +43,13 @@ instructions live in `root adapters inspect --agent codex|claude`. See
 
 ## Protocol
 
-- Revision: `2024-11-05` (unknown client revisions fall back to this).
+- `initialize` accepts handshake revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, and echoes the revision the client requested.
+- An unknown `initialize` `protocolVersion` counter-offers `2025-11-25`.
+- `2026-07-28` is accepted as the per-request revision (`params._meta["io.modelcontextprotocol/protocolVersion"]` and the `MCP-Protocol-Version` header). It is not rejected.
 - HTTP, when enabled, is Streamable HTTP `POST /mcp` on `127.0.0.1` only.
   `Authorization: Bearer` is required. `initialize` returns `Mcp-Session-Id`;
   later calls send it back. `GET` is refused. `DELETE` ends the session.
-  Protocol `2026-07-28` is rejected. The token is never accepted in the URL.
+  The token is never accepted in the URL.
 - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
   `tools/call`.
 
@@ -55,24 +57,29 @@ instructions live in `root adapters inspect --agent codex|claude`. See
 
 | Tool | Capability | Purpose |
 |------|-----------|---------|
-| `workspace.get` | read | Workspace identity and repository |
-| `workspace.status` | read | Identity, active goal, work counts |
-| `work.get_goal` | read | Active goal |
-| `work.list_decisions` | read | Recorded decisions |
-| `work.record_decision` | record | Record a decision (agent-attributed) |
-| `work.list_findings` | read | Recorded findings |
-| `work.record_finding` | record | Record an evidence-backed finding |
-| `work.list_artifacts` | read | Recorded artifact references |
-| `continuity.checkpoint` | checkpoint | Create an immutable checkpoint |
-| `continuity.resume` | read | Produce a continuation package |
-| `continuity.handoff` | read | Produce a portable handoff package |
-| `environment.status` | read | Observed Root environment state |
-| `environment.verify` | environment_verify | Honest observed status (never claims verification) |
+| `get_workspace` | read | Workspace identity, active goal, and record counts |
+| `get_goal` | read | Active goal only |
+| `list_records` | read | Decision, finding, or artifact records (`kind`) |
+| `record_decision` | record | Record a durable decision (agent-attributed) |
+| `set_goal` | record | Replace the active goal |
+| `record_finding` | record | Record an evidence-backed finding |
+| `record_artifact` | record | Record a reference to an existing file path |
+| `create_checkpoint` | checkpoint | Write an immutable checkpoint |
+| `get_resume` | read | Read a continuation package |
+| `get_handoff` | read | Read a portable handoff package |
+| `get_environment` | read | Observed environment state only |
+| `plan_package` | environment_verify | Preview an install; does not install |
+| `verify_package` | environment_verify | Check one package; does not change the machine |
+| `request_install` | environment_verify | Queue an install approval; does not install |
+| `request_rollback` | environment_verify | Queue a rollback of the newest profile snapshot; does not roll back until `root approval approve` |
+| `get_agent` | read | Safe Install Protocol or capability list (`part`: `instructions` or `capabilities`) |
 
 ## Authorization
 
-Capabilities are enforced server-side. An absent `~/.root/mcp.toml` grants all
-capabilities; an explicit `deny` removes one:
+Capabilities are enforced server-side. The policy file is `$ROOT_DIR/mcp.toml`.
+A missing file allows every capability. An unreadable file, unparseable TOML, or
+an unknown key denies every capability. An explicit `deny` removes one known
+capability:
 
 ```toml
 [capabilities]

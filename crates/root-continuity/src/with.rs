@@ -451,11 +451,11 @@ fn secret_shaped_count(env: &CanonicalEnv) -> usize {
 pub(crate) fn target_instruction_text(target: &str) -> anyhow::Result<String> {
     match target {
         "opencode" => Ok("Root continuity instructions (OpenCode)\n\
-             - Inspect Root before you start: call workspace.status and work.get_goal.\n\
-             - Record durable decisions with work.record_decision when a choice must survive this session.\n\
-             - Record evidence-backed findings with work.record_finding when you learn something that changes direction.\n\
-             - Create a checkpoint with continuity.checkpoint before stopping or switching agents.\n\
-             - Resume with continuity.resume from the latest checkpoint, or use continuity.handoff to brief another agent.\n\
+             - Inspect Root before you start: call get_workspace and get_goal.\n\
+             - Record durable decisions with record_decision when a choice must survive this session.\n\
+             - Record evidence-backed findings with record_finding when you learn something that changes direction.\n\
+             - Create a checkpoint with create_checkpoint before stopping or switching agents.\n\
+             - Resume with get_resume from the latest checkpoint, or use get_handoff to brief another agent.\n\
              Root captures durable engineering state, not chain-of-thought or raw transcripts."
             .to_string()),
         _ => root_adapters::root_instructions(target),

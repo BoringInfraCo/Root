@@ -78,10 +78,10 @@ root-cli (bin)
   ├─ package/environment: root-core → root-lockfile, root-nix, root-snapshot, root-doctor, root-verify, root-sandbox
   ├─ agent configuration: root-agent-bundle → root-lockfile
   ├─ continuity:          root-continuity → root-work, root-agent-bundle, root-adapters, root-lockfile
-  ├─ local capability:    root-mcp → root-work, root-continuity
+  ├─ local capability:    root-mcp → root-work, root-continuity, root-agent, root-core, root-nix
   └─ identity helpers:    root-adapters (standalone)
 
-root-agent                   # static Safe Install Protocol serializer; NOT wired into CLI
+root-agent                   # static Safe Install Protocol serializer; root-cli depends on it
 root-eval                    # skill-evaluation domain: task records, context manifests, plan hashing, materialization, supervised runner, evidence/store, scheduler/report, feasibility driver (M1-M6; no CLI yet) → root-lockfile
 ```
 
@@ -118,3 +118,40 @@ Every command supports `--json` flag for structured output. Exit codes:
 ## Skill packs
 
 `skills/` contains agent onboarding files for Codex (`skills/codex/AGENTS.md`), Claude (`skills/claude/SKILL.md`), Cursor (`skills/cursor/root.mdc`), and generic agents (`skills/generic/ROOT_AGENT_PROTOCOL.md`). These teach agents to use Root instead of Brew/curl for system tool installs.
+
+## MCP cold start
+
+Use the development `root` binary and a temp `ROOT_DIR`. Never use `~/.root`. `root approval approve` is what executes an install or a rollback. These steps must not call it against the user's Nix profile.
+
+Existing tests already cover this path. `crates/root-cli/tests/mcp.rs` uses a temp `ROOT_DIR`, a stdio handshake, an HTTP bearer, and a daemon proxy. `crates/root-mcp/src/tests.rs` test `every_advertised_builtin_is_called_and_filters_apply` calls every advertised built-in and checks filters.
+
+`plan_package` with an unknown package name fails inside `resolve_package` and does not prove Nix ran. Process isolation is not OS isolation: a process that can read the socket and the token can call the daemon.
+
+1. Build with `CARGO_TARGET_DIR` outside the repo. The in-repo `target/` directory may be an iCloud placeholder.
+
+   ```bash
+   export CARGO_TARGET_DIR=/tmp/root-dev-target
+   cargo build -p root-cli --bin root
+   ```
+
+   The binary is `$CARGO_TARGET_DIR/debug/root`. Leave `ROOTD_IDLE_EXIT` unset so this daemon stays up.
+
+2. Export `ROOT_DIR` to a fresh `mktemp` directory. Create a second temp directory, `git init` it, and work there. `crates/root-cli/tests/mcp.rs` also commits one file (`README.md`, message `initial`) before workspace init.
+
+3. From that repo, run `"$CARGO_TARGET_DIR/debug/root" init`. That is the `workspace init` alias the CLI test calls.
+
+4. Start `"$CARGO_TARGET_DIR/debug/root" mcp daemon --http 127.0.0.1:9741` in the background. Any free loopback port works; the HTTP test passes `127.0.0.1:0` and reads the bound address. Wait until `$ROOT_DIR/rootd.http` shows the listener. The bearer file is `$ROOT_DIR/rootd.token`, mode `0600`. Do not print the token.
+
+5. HTTP `initialize` with `protocolVersion` `2025-11-25`. POST to `http://<address in rootd.http>/mcp` with header `Authorization: Bearer` read from the token file and `Content-Type: application/json`. Do not put the token in the URL. Body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"cold-start","version":"0"}}}`. `result.instructions` must contain `get_workspace` and must not contain `workspace.status`. Send the response `Mcp-Session-Id` on the calls below.
+
+6. `tools/list` returns 16 built-in tools. `request_install` has `readOnlyHint` false.
+
+7. `tools/call` `get_workspace` with `{}` succeeds (`isError` false).
+
+8. `tools/call` `request_install` with an unknown extra argument fails. The test sends `{"package":"not-a-root-package","extra":true}`. The call must not create `$ROOT_DIR/environment/intents.json`.
+
+9. `tools/call` `set_goal` with a non-secret `statement` (the test uses `Exercise every built-in tool`), then `tools/call` `get_goal` shows that statement.
+
+10. Stop the daemon and delete the temp `ROOT_DIR` and the temp git repo.
+
+The macOS gate commands are `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all`, with `CARGO_TARGET_DIR` outside the repo. Those commands are the gate. Once recorded, the report is `Docs/Validation/MACOS_CI_GATE.md`. That path is not in the tree yet, so it does not already contain a result.

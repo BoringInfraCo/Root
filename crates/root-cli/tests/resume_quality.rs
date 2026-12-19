@@ -778,16 +778,16 @@ fn record_task_a(fixture: &Fixture, brief: &Brief, from: &str) -> String {
     // real source harness (codex or claude), never a synthetic "agent-a".
     let mut mcp = Mcp::start(fixture, from);
     for decision in brief.decisions {
-        mcp.call("work.record_decision", json!({ "statement": decision }));
+        mcp.call("record_decision", json!({ "statement": decision }));
     }
     for (index, finding) in brief.findings.iter().enumerate() {
         mcp.call(
-            "work.record_finding",
+            "record_finding",
             json!({ "statement": finding, "evidence_ref": brief.evidence[index] }),
         );
     }
     let checkpoint = mcp.call(
-        "continuity.checkpoint",
+        "create_checkpoint",
         json!({ "message": brief.checkpoint_message }),
     );
     checkpoint

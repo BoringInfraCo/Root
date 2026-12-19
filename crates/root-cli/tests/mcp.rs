@@ -197,14 +197,14 @@ fn mcp_stdio_handshake_and_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"workspace.status"));
-    assert!(names.contains(&"work.record_decision"));
+    assert!(names.contains(&"get_workspace"));
+    assert!(names.contains(&"record_decision"));
 
     let record = server.request(
         4,
         "tools/call",
         serde_json::json!({
-            "name": "work.record_decision",
+            "name": "record_decision",
             "arguments": { "statement": "MCP records agent decisions" },
         }),
     );
@@ -218,7 +218,7 @@ fn mcp_stdio_handshake_and_tools() {
     let status = server.request(
         5,
         "tools/call",
-        serde_json::json!({ "name": "workspace.status", "arguments": {} }),
+        serde_json::json!({ "name": "get_workspace", "arguments": {} }),
     );
     assert_eq!(status["result"]["isError"], false);
     assert_eq!(
@@ -240,14 +240,14 @@ fn mcp_status_reports_workspace_capabilities_and_tools() {
     assert_eq!(status["success"], true);
     assert_eq!(status["workspace"]["name"], "campfire");
     assert_eq!(status["policy_source"], "default");
-    assert_eq!(status["protocol_version"], "2024-11-05");
+    assert_eq!(status["protocol_version"], "2026-07-28");
     assert_eq!(status["capabilities"]["read"], "allow");
     assert_eq!(status["capabilities"]["record"], "allow");
     assert_eq!(status["capabilities"]["checkpoint"], "allow");
     assert_eq!(status["capabilities"]["environment_verify"], "allow");
     let tools = status["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|tool| tool == "workspace.status"));
-    assert!(tools.iter().any(|tool| tool == "continuity.resume"));
+    assert!(tools.iter().any(|tool| tool == "get_workspace"));
+    assert!(tools.iter().any(|tool| tool == "get_resume"));
 
     std::fs::write(
         fixture.root_dir.join("mcp.toml"),
@@ -267,14 +267,14 @@ fn capability_list_registers_namespaced_builtin_tools() {
     let tools = listed.as_array().expect("capability list is an array");
     let decision = tools
         .iter()
-        .find(|tool| tool["name"] == "work.record_decision")
-        .expect("work.record_decision is registered");
+        .find(|tool| tool["name"] == "record_decision")
+        .expect("record_decision is registered");
     assert_eq!(decision["namespace"], "work");
     assert_eq!(decision["capability"], "record");
 
-    let inspected = fixture.json(&["capability", "inspect", "continuity.resume", "--json"]);
+    let inspected = fixture.json(&["capability", "inspect", "get_resume", "--json"]);
     assert_eq!(inspected["namespace"], "continuity");
-    assert_eq!(inspected["name"], "continuity.resume");
+    assert_eq!(inspected["name"], "get_resume");
 
     let missing = fixture.run(&["capability", "inspect", "email.send", "--json"]);
     assert!(!missing.status.success());
@@ -325,7 +325,7 @@ fn mcp_serve_proxies_to_an_already_running_rootd() {
         2,
         "tools/call",
         serde_json::json!({
-            "name": "work.record_decision",
+            "name": "record_decision",
             "arguments": { "statement": "Recorded through rootd" },
         }),
     );
@@ -398,7 +398,7 @@ fn http_requires_bearer_on_loopback_and_the_socket() {
         .trim();
     assert!(init.contains("\"name\":\"root\""), "{init}");
 
-    let call_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"work.record_decision","arguments":{"statement":"Recorded over HTTP"}}}"#;
+    let call_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"record_decision","arguments":{"statement":"Recorded over HTTP"}}}"#;
     let call = http_exchange(
         &addr,
         &format!(
@@ -431,7 +431,10 @@ fn http_requires_bearer_on_loopback_and_the_socket() {
         ),
     );
     assert!(modern.starts_with("HTTP/1.1 400"), "{modern}");
-    assert!(modern.contains("2024-11-05"), "{modern}");
+    assert!(
+        modern.contains("MCP-Protocol-Version does not match the request protocol version"),
+        "{modern}"
+    );
 
     let sock = std::fs::read_to_string(fixture.root_dir.join("rootd.path")).unwrap();
     let mut unix = std::os::unix::net::UnixStream::connect(sock.trim()).unwrap();

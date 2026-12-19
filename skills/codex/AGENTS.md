@@ -18,7 +18,7 @@ When you (the agent) need a system tool — a CLI, runtime, language server, dat
 
 ## Safe Install Protocol
 
-The protocol is a 6-step cycle. Every step uses `--json` so the agent can parse results programmatically.
+The protocol is five steps. Rollback is optional. Every step uses `--json` so the agent can parse results programmatically.
 
 ### 1. Doctor — inspect environment health
 
@@ -52,21 +52,13 @@ root verify <package> --json
 
 Root runs each binary the package exposes (via `--help`, `-h`, `--version`) and reports success/failure per binary. If any binary fails, proceed to rollback.
 
-### 5. Rollback — revert to the known-good state on failure
+### 5. Rollback — optional
 
 ```bash
 root rollback --last --json
 ```
 
-Restores the exact package set from the most recent snapshot. Always run this if verification fails.
-
-### 6. Summarize — tell the user what changed
-
-After install or rollback, briefly explain:
-- What was installed or removed
-- Whether verification passed or failed
-- Whether rollback was triggered
-- What unchanged tools remain
+Revert to the previous snapshot if verification fails.
 
 ---
 
@@ -134,7 +126,7 @@ The agent **must warn the user and ask for confirmation** before proceeding in t
 
 | Condition | Action |
 |---|---|
-| Root is not installed | Warn, suggest installing Nix + Root |
+| Root is not installed | Warn, and point at the Root installer. Root installs Nix through its installer |
 | Nix is missing and Root cannot init | Warn, do not use alternative installers |
 | `root doctor` reports errors | Show issues, ask if user wants to proceed |
 | Package resolution is ambiguous | Show search results, ask user to specify |
@@ -149,7 +141,7 @@ The agent **must warn the user and ask for confirmation** before proceeding in t
 If Root is unavailable (not installed, Nix missing, or initialization failed), **do not** silently fall back to Brew or other installers. Instead:
 
 1. Inform the user that Root is unavailable.
-2. Offer to install Root (requires Nix: `curl -L https://nixos.org/nix/install | sh`).
+2. Offer to install Root. Nix is required. The installer offers Determinate Nix if it is missing (`curl -fsSL https://boringinfra.company/root/install.sh | sh`). Root installs Nix through its installer.
 3. Only proceed with an alternative if the user explicitly authorizes it.
 
 ---
@@ -164,6 +156,6 @@ Root also persists engineering work independently of this agent session. When a 
 - Continue elsewhere — `root resume --json`, `root handoff --to claude --json`
 - After interruption — `root recover --json`
 
-Over MCP the same operations are tools: `workspace.status`, `work.record_decision`, `work.record_finding`, `continuity.checkpoint`, `continuity.resume`, `continuity.handoff`. Start it with `root mcp serve`; inspect it with `root mcp status --json`.
+Over MCP the same operations are tools: `get_workspace`, `record_decision`, `record_finding`, `create_checkpoint`, `get_resume`, `get_handoff`. Start it with `root mcp serve`; inspect it with `root mcp status --json`.
 
 Record decisions and findings only when they are durable and evidence-backed — not chain-of-thought. Never persist credentials; Root refuses obvious secrets.

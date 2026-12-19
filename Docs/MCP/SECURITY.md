@@ -1,8 +1,8 @@
 # Root MCP Security Model
 
 This document describes what the local Root MCP server does and does not
-protect. It is deliberately conservative. Root v0.5 is a single-user, local
-tool; it is not a multi-tenant service.
+protect. It is deliberately conservative. The current local MCP server is a
+single-user, local tool; it is not a multi-tenant service.
 
 ## Workspace isolation
 
@@ -19,26 +19,37 @@ Capabilities are enforced server-side before dispatch:
 
 | Capability | Governs |
 |------------|---------|
-| `read` | read-only tools |
-| `record` | `work.record_decision`, `work.record_finding` |
-| `checkpoint` | `continuity.checkpoint` |
-| `environment_verify` | `environment.verify` |
+| `read` | `get_workspace`, `get_goal`, `list_records`, `get_resume`, `get_handoff`, `get_environment`, `get_agent` |
+| `record` | `record_decision`, `set_goal`, `record_finding`, `record_artifact` |
+| `checkpoint` | `create_checkpoint` |
+| `environment_verify` | `plan_package`, `verify_package`, `request_install`, `request_rollback` |
 
-An absent `~/.root/mcp.toml` allows every capability. An explicit `deny` removes
-one. Enforcement is server-side; a client cannot grant itself a capability. A
-denied call returns a tool error and performs no mutation.
+`get_agent` takes `part` `instructions` or `capabilities`. `request_install` and `request_rollback` only queue a human approval. `root approval approve` is what executes. `record_artifact` records a path.
+
+The policy file is `$ROOT_DIR/mcp.toml`. A missing file allows every capability.
+An unreadable file, unparseable TOML, or an unknown key denies every capability
+and records the policy source as invalid. Known keys are `read`, `record`,
+`checkpoint`, and `environment_verify`. An explicit `deny` removes one known
+capability. Enforcement is server-side; a client cannot grant itself a
+capability. A denied call returns a tool error and performs no mutation.
+
+Connector read tools honor `read = "deny"` and return a policy error before the
+rate limit, the approval queue, or a child process. Write and destructive
+connector tools still queue.
 
 ## Mutation surface
 
 The mutation surface is intentionally small:
 
-- record a decision or finding;
+- record a decision, finding, or goal, and `record_artifact` records a path;
 - create an immutable checkpoint;
+- `request_install` and `request_rollback` only queue a human approval; they do not install or roll back;
+- `root approval approve` is what executes a queued install or rollback;
 - (indirectly) start an agent-attributed session on `initialize`.
 
-Root does **not** expose package installation, environment mutation, MCP server
-configuration changes, Git mutation, shell execution, or filesystem writes
-through MCP.
+Root does **not** expose MCP server configuration changes, Git mutation, or
+shell execution through MCP. An install or rollback runs only after
+`root approval approve`.
 
 ## Input validation
 
@@ -58,11 +69,10 @@ through MCP.
 
 MCP exposes no arbitrary shell or filesystem mutation.
 
-- `continuity.checkpoint` and `continuity.resume` derive artifact paths from
-  records already stored in the workspace. MCP cannot submit a new artifact
-  path, upload a file, or read an arbitrary path.
-- `environment.status` / `environment.verify` read only `Rootfile`, `root.lock`,
-  and the `profiles/default` reference under `ROOT_DIR`.
+- `record_artifact` records a path: a reference to an existing file. It does not upload file bytes.
+- `create_checkpoint` and `get_resume` use records already stored in the workspace. They do not read an arbitrary path.
+- `get_environment` reports observed state. `plan_package` and `verify_package` do not change the machine.
+- `request_install` and `request_rollback` only queue a human approval. `root approval approve` is what executes the install or rollback.
 
 ## Session attribution
 
@@ -84,17 +94,25 @@ MCP exposes no arbitrary shell or filesystem mutation.
   bind addresses are refused. A token in the URL is refused. A present
   `Origin` must be `http://127.0.0.1:<port>` or `http://localhost:<port>`.
 - The token is a local shared secret, not an OAuth access token. A process
+  that can read `$ROOT_DIR/rootd.token` and the socket is the user. This is
+  the same-user trust boundary, and it is not an OS sandbox. A process
   running as the same user can read the token file. This does not stop that
   user. It stops other users and browser pages that can reach loopback but
   cannot read the file.
 - No OS sandbox around the MCP process; isolation is by convention and by the
   narrow tool surface, not by privilege separation.
+- Work state, policy, the bearer token, and the socket follow `ROOT_DIR`. The
+  Nix profile does not. CLI install and rollback, and MCP `live_adapter`, use
+  `$HOME/.root/profiles/default`. `root approval approve` can change that
+  profile even when `ROOT_DIR` is a temp directory.
+- `request_rollback` and `root rollback --last` restore the newest shared
+  profile snapshot, not one agent's private change. Two sessions sharing
+  `$HOME/.root` can undo each other.
 - Secret detection is heuristic and incomplete. Do not rely on it as a secrets
   manager.
 - Provenance and session identity are not cryptographically verified.
 - Denial is per capability, not per tool or per workspace; there is no RBAC.
-- There is no public TCP listener. Loopback HTTP is opt-in and does not speak
-  the 2026-07-28 per-request protocol.
+- There is no public TCP listener. Loopback HTTP is opt-in. An unknown `initialize` version counter-offers `2025-11-25`. `2026-07-28` is accepted as the per-request revision, not rejected.
 - Connector manifests store credential names and scopes, never values. A
   connector process is started with a scrubbed environment and an empty
   working directory. Grants other than `none` are rejected. This is not a
@@ -133,3 +151,4 @@ MCP exposes no arbitrary shell or filesystem mutation.
   bank number is refused and not written. `root finance approve` changes the
   intent to approved and does not move money. `root approval approve` does not
   pay either. Intents are mode `0600` under `$ROOT_DIR/finance/intents.json`.
+- `root-eval` is not a release claim. Its feasibility verdict remains deferred.

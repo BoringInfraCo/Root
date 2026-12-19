@@ -25,6 +25,15 @@ pub struct HandoffCheckpoint {
     pub work_revision: i64,
 }
 
+/// File-artifact reference included in a handoff. Kind, uri, and fingerprint
+/// only: the package does not carry file bytes.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HandoffArtifact {
+    pub kind: String,
+    pub uri: String,
+    pub fingerprint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HandoffReport {
     pub handoff_id: String,
@@ -35,7 +44,7 @@ pub struct HandoffReport {
     pub state: Vec<String>,
     pub decisions: Vec<DecisionRecord>,
     pub findings: Vec<FindingRecord>,
-    pub artifacts: Vec<ArtifactRecord>,
+    pub artifacts: Vec<HandoffArtifact>,
     pub environment: EnvironmentState,
     pub drift: DriftReport,
     pub suggested_continuation: Vec<String>,
@@ -57,13 +66,21 @@ pub fn handoff(cwd: &Path, to: Option<&str>) -> Result<HandoffReport> {
         None => None,
     };
 
-    Ok(project(
+    // Current goal, not the checkpoint snapshot. Absence is an empty goal.
+    let goal = store.active_goal()?;
+    // Listing failure fails the handoff. An empty list is still recorded below.
+    let artifacts = store.list_artifacts()?;
+
+    let mut handoff = project(
         report,
         root_work::id::handoff_id(),
         from,
         target,
         instructions,
-    ))
+    );
+    handoff.goal = goal;
+    handoff.artifacts = artifacts.iter().map(handoff_artifact).collect();
+    Ok(handoff)
 }
 
 fn normalize_target(to: Option<&str>) -> Result<Option<String>> {
@@ -125,7 +142,7 @@ fn project(
         state,
         decisions: report.decisions,
         findings: report.findings,
-        artifacts: report.artifacts,
+        artifacts: report.artifacts.iter().map(handoff_artifact).collect(),
         environment: report.environment_state,
         drift: report.drift,
         suggested_continuation,
@@ -185,6 +202,23 @@ pub fn render_handoff(report: &HandoffReport) -> String {
         None => out.push_str("  (none)\n"),
     }
 
+    out.push_str("\nArtifacts\n");
+    if report.artifacts.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for artifact in &report.artifacts {
+            match &artifact.fingerprint {
+                Some(fingerprint) => out.push_str(&format!(
+                    "  {}  {}  {fingerprint}\n",
+                    artifact.kind, artifact.uri
+                )),
+                None => {
+                    out.push_str(&format!("  {}  {}\n", artifact.kind, artifact.uri));
+                }
+            }
+        }
+    }
+
     out.push_str("\nEnvironment\n");
     out.push_str(&format!(
         "  {}\n",
@@ -201,6 +235,105 @@ pub fn render_handoff(report: &HandoffReport) -> String {
     }
 
     out
+}
+
+/// Render a continuation package in the text shared by the CLI and MCP.
+pub fn render_resume(report: &ResumeReport) -> String {
+    let mut msg = String::from("Root Resume\n");
+
+    msg.push_str("\nGoal\n");
+    match &report.goal {
+        Some(goal) => msg.push_str(&format!("  {}\n", goal.statement)),
+        None => msg.push_str("  (none)\n"),
+    }
+
+    msg.push_str("\nCheckpoint\n");
+    msg.push_str(&format!("  {}\n", report.checkpoint.id));
+    if let Some(message) = &report.checkpoint.message {
+        msg.push_str(&format!("  {}\n", message));
+    }
+
+    msg.push_str("\nCurrent state\n");
+    msg.push_str(&format!("  {}\n", report.current_state.summary));
+
+    if !report.findings.is_empty() {
+        msg.push_str("\nFindings\n");
+        for finding in &report.findings {
+            msg.push_str(&format!("  {}\n", finding.statement));
+        }
+        if report.findings_omitted > 0 {
+            msg.push_str(&format!(
+                "  ({} older findings omitted)\n",
+                report.findings_omitted
+            ));
+        }
+    }
+
+    if !report.decisions.is_empty() {
+        msg.push_str("\nDecisions\n");
+        for decision in &report.decisions {
+            msg.push_str(&format!("  {}\n", decision.statement));
+        }
+        if report.decisions_omitted > 0 {
+            msg.push_str(&format!(
+                "  ({} older decisions omitted)\n",
+                report.decisions_omitted
+            ));
+        }
+    }
+
+    if !report.artifacts.is_empty() {
+        msg.push_str("\nRelevant artifacts\n");
+        for artifact in &report.artifacts {
+            msg.push_str(&format!("  {}\n", artifact.uri));
+        }
+        if report.artifacts_omitted > 0 {
+            msg.push_str(&format!(
+                "  ({} older artifacts omitted)\n",
+                report.artifacts_omitted
+            ));
+        }
+    }
+
+    msg.push_str("\nEnvironment\n");
+    msg.push_str(&format!(
+        "  {}\n",
+        resume_environment_label(&report.environment_state.status)
+    ));
+
+    msg.push_str("\nDrift\n");
+    if report.drift.items.is_empty() {
+        msg.push_str("  None detected.\n");
+    } else {
+        for item in &report.drift.items {
+            msg.push_str(&format!("  [{}] {}\n", item.level, item.detail));
+        }
+    }
+
+    msg.push_str("\nSuggested continuation\n");
+    for suggestion in &report.suggested_continuation {
+        msg.push_str(&format!("  Suggestion (not verified): {}\n", suggestion));
+    }
+
+    msg
+}
+
+fn resume_environment_label(status: &str) -> &'static str {
+    match status {
+        ENV_VERIFIED => "Root environment verified.",
+        ENV_OBSERVED => "Root environment observed (Rootfile and root.lock present).",
+        ENV_UNKNOWN => "Root environment partially observed.",
+        ENV_MISSING => "No Root environment declared.",
+        _ => "Root environment status unknown.",
+    }
+}
+
+fn handoff_artifact(artifact: &ArtifactRecord) -> HandoffArtifact {
+    HandoffArtifact {
+        kind: artifact.kind.clone(),
+        uri: artifact.uri.clone(),
+        fingerprint: artifact.fingerprint.clone(),
+    }
 }
 
 fn agent_label(value: &Option<String>) -> String {
@@ -591,6 +724,7 @@ mod tests {
             "State",
             "Important decisions",
             "Latest finding",
+            "Artifacts",
             "Environment",
             "Drift",
         ] {
@@ -599,5 +733,49 @@ mod tests {
         assert!(rendered.contains("Tokens are hashed"));
         assert!(rendered.contains("Consumption fails"));
         assert!(rendered.contains("Claude Code"));
+        assert!(rendered.contains("\nArtifacts\n  (none)\n"));
+    }
+
+    #[test]
+    fn rendered_handoff_includes_the_goal_statement_and_artifact_uri() {
+        let fixture = Fixture::new("goal_artifact");
+        let _guard = RootDirGuard::set(&fixture.root_dir);
+        crate::create(&fixture.repo, Some("before goal")).unwrap();
+
+        let statement = "Ship the continuity handoff";
+        let uri = "notes/handoff.txt";
+        let fingerprint = "sha256:handoff-note";
+        let mut store = fixture.store();
+        store.set_goal(statement).unwrap();
+        store
+            .add_artifact(root_work::NewArtifact {
+                kind: root_work::ARTIFACT_FILE,
+                uri,
+                fingerprint: Some(fingerprint),
+                evidence_ref: None,
+            })
+            .unwrap();
+        drop(store);
+
+        let report = handoff(&fixture.repo, None).unwrap();
+        assert_eq!(
+            report.goal.as_ref().map(|goal| goal.statement.as_str()),
+            Some(statement)
+        );
+        assert_eq!(report.artifacts.len(), 1);
+        assert_eq!(report.artifacts[0].kind, root_work::ARTIFACT_FILE);
+        assert_eq!(report.artifacts[0].uri, uri);
+        assert_eq!(
+            report.artifacts[0].fingerprint.as_deref(),
+            Some(fingerprint)
+        );
+
+        let rendered = render_handoff(&report);
+        assert_eq!(rendered.matches("\nGoal\n").count(), 1);
+        assert_eq!(rendered.matches("\nArtifacts\n").count(), 1);
+        assert_eq!(rendered.matches(statement).count(), 1);
+        assert!(rendered.contains(uri), "{rendered}");
+        assert!(rendered.contains(fingerprint), "{rendered}");
+        assert!(rendered.contains(root_work::ARTIFACT_FILE), "{rendered}");
     }
 }

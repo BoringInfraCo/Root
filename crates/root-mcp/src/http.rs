@@ -1,12 +1,15 @@
 //! Opt-in Streamable HTTP on loopback.
 //!
-//! This is the 2025-03-26 POST/session shape over the same JSON-RPC session as
-//! stdio (`2024-11-05`). It is not the 2026-07-28 per-request protocol.
-//! `Authorization: Bearer` is required. The token is never accepted in the URL.
-//! GET is refused (no server-initiated stream). DELETE ends a session.
+//! Handshake revisions use the 2025-03-26 POST/session shape (`initialize`, then
+//! `Mcp-Session-Id`). A `2026-07-28` request is accepted when the
+//! `MCP-Protocol-Version` header matches `_meta`, and does not require a prior
+//! `initialize`. `Authorization: Bearer` is required. The token is never
+//! accepted in the URL. GET is refused (no server-initiated stream). DELETE
+//! ends a session.
 
 use crate::auth;
 use crate::jsonrpc;
+use crate::protocol;
 use crate::server::{handle_message, open_session};
 use crate::session::ServerState;
 use anyhow::{Context, Result};
@@ -53,19 +56,19 @@ pub fn serve(listener: TcpListener, cwd: PathBuf, token: String) -> Result<()> {
     Ok(())
 }
 
-struct Request {
-    method: String,
-    path: String,
-    query: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
-struct Response {
-    status: u16,
-    reason: &'static str,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) reason: &'static str,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 fn dispatch(
@@ -120,18 +123,11 @@ fn dispatch(
     }
 }
 
-fn post(sessions: &mut HashMap<String, ServerState>, cwd: &Path, request: &Request) -> Response {
-    if let Some(version) = request.headers.get("mcp-protocol-version") {
-        if version == "2026-07-28" {
-            return json_error(
-                400,
-                "Bad Request",
-                -32022,
-                Value::Null,
-                "unsupported protocol version 2026-07-28; this listener speaks 2024-11-05",
-            );
-        }
-    }
+pub(crate) fn post(
+    sessions: &mut HashMap<String, ServerState>,
+    cwd: &Path,
+    request: &Request,
+) -> Response {
     if let Some(accept) = request.headers.get("accept") {
         if !accept.to_ascii_lowercase().contains("application/json") {
             return text(
@@ -164,41 +160,23 @@ fn post(sessions: &mut HashMap<String, ServerState>, cwd: &Path, request: &Reque
     };
     let rpc_id = body.get("id").cloned().unwrap_or(Value::Null);
     let method = body.get("method").and_then(Value::as_str).unwrap_or("");
-    if method == "initialize" {
-        let mut state = match open_session(cwd) {
-            Ok(state) => state,
-            Err(error) => {
-                return json_error(
-                    400,
-                    "Bad Request",
-                    jsonrpc::INTERNAL_ERROR,
-                    rpc_id,
-                    error.to_string(),
-                );
-            }
-        };
-        let response = handle_message(&mut state, body);
-        if response
-            .as_ref()
-            .and_then(|value| value.get("error"))
-            .is_some()
-        {
-            return json_ok(response, None);
+    if let Some(response) = protocol_header_response(&body, request, rpc_id.clone()) {
+        return response;
+    }
+    let request_view = match crate::tools::parse_query(&request.query) {
+        Ok(view) => view,
+        Err(message) => {
+            return json_error(400, "Bad Request", jsonrpc::INVALID_PARAMS, rpc_id, message);
         }
-        let id = match crate::auth::random_hex(16) {
-            Ok(id) => id,
-            Err(error) => {
-                return json_error(
-                    500,
-                    "Internal Server Error",
-                    jsonrpc::INTERNAL_ERROR,
-                    rpc_id,
-                    error.to_string(),
-                );
-            }
-        };
-        sessions.insert(id.clone(), state);
-        return json_ok(response, Some(id));
+    };
+    let header_version = request
+        .headers
+        .get("mcp-protocol-version")
+        .map(String::as_str);
+    let modern_http = header_version == Some(protocol::MODERN_PROTOCOL_VERSION);
+    let has_session = request.headers.contains_key("mcp-session-id");
+    if method == "initialize" || (modern_http && !has_session) {
+        return open_and_handle(sessions, cwd, body, rpc_id, request_view);
     }
     let Some(session_id) = request.headers.get("mcp-session-id") else {
         return json_error(
@@ -218,6 +196,7 @@ fn post(sessions: &mut HashMap<String, ServerState>, cwd: &Path, request: &Reque
             "unknown session",
         );
     };
+    state.request_view = request_view;
     let response = handle_message(state, body);
     if response.is_none() {
         return Response {
@@ -228,6 +207,99 @@ fn post(sessions: &mut HashMap<String, ServerState>, cwd: &Path, request: &Reque
         };
     }
     json_ok(response, None)
+}
+
+fn protocol_header_response(body: &Value, request: &Request, rpc_id: Value) -> Option<Response> {
+    let version = request.headers.get("mcp-protocol-version")?;
+    if version == protocol::MODERN_PROTOCOL_VERSION {
+        if protocol::message_meta_protocol_version(body) != Some(protocol::MODERN_PROTOCOL_VERSION)
+        {
+            return Some(json_error(
+                400,
+                "Bad Request",
+                jsonrpc::INVALID_REQUEST,
+                rpc_id,
+                "MCP-Protocol-Version does not match the request protocol version",
+            ));
+        }
+        return None;
+    }
+    if protocol::is_handshake_version(version) {
+        return None;
+    }
+    Some(json_payload(
+        400,
+        "Bad Request",
+        jsonrpc::error_with_data(
+            rpc_id,
+            jsonrpc::UNSUPPORTED_PROTOCOL_VERSION,
+            "Unsupported protocol version",
+            serde_json::json!({
+                "supported": protocol::SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": version,
+            }),
+        ),
+    ))
+}
+
+fn open_and_handle(
+    sessions: &mut HashMap<String, ServerState>,
+    cwd: &Path,
+    body: Value,
+    rpc_id: Value,
+    request_view: crate::session::ToolView,
+) -> Response {
+    let mut state = match open_session(cwd) {
+        Ok(state) => state,
+        Err(error) => {
+            return json_error(
+                400,
+                "Bad Request",
+                jsonrpc::INTERNAL_ERROR,
+                rpc_id,
+                error.to_string(),
+            );
+        }
+    };
+    state.session_view = request_view.clone();
+    state.request_view = request_view;
+    let response = handle_message(&mut state, body);
+    if !state.is_initialized() {
+        return match response {
+            None => accepted(),
+            Some(value) => json_ok(Some(value), None),
+        };
+    }
+    let id = match crate::auth::random_hex(16) {
+        Ok(id) => id,
+        Err(error) => {
+            return json_error(
+                500,
+                "Internal Server Error",
+                jsonrpc::INTERNAL_ERROR,
+                rpc_id,
+                error.to_string(),
+            );
+        }
+    };
+    sessions.insert(id.clone(), state);
+    match response {
+        None => {
+            let mut http = accepted();
+            http.headers.push(("Mcp-Session-Id".into(), id));
+            http
+        }
+        Some(value) => json_ok(Some(value), Some(id)),
+    }
+}
+
+fn accepted() -> Response {
+    Response {
+        status: 202,
+        reason: "Accepted",
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
 }
 
 fn delete(sessions: &mut HashMap<String, ServerState>, request: &Request) -> Response {
@@ -270,14 +342,35 @@ pub fn origin_allowed(origin: &str, port: u16) -> bool {
 
 fn json_ok(message: Option<Value>, session: Option<String>) -> Response {
     let body = message.unwrap_or(Value::Null);
-    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let (status, reason) = match body
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+    {
+        Some(jsonrpc::SESSION_NOT_INITIALIZED) => (403, "Forbidden"),
+        _ => (200, "OK"),
+    };
+    json_payload_with_session(status, reason, body, session)
+}
+
+fn json_payload(status: u16, reason: &'static str, payload: Value) -> Response {
+    json_payload_with_session(status, reason, payload, None)
+}
+
+fn json_payload_with_session(
+    status: u16,
+    reason: &'static str,
+    payload: Value,
+    session: Option<String>,
+) -> Response {
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut headers = vec![("Content-Type".into(), "application/json".into())];
     if let Some(session) = session {
         headers.push(("Mcp-Session-Id".into(), session));
     }
     Response {
-        status: 200,
-        reason: "OK",
+        status,
+        reason,
         headers,
         body: bytes,
     }

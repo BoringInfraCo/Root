@@ -9,11 +9,11 @@ When installing system tools, CLIs, runtimes, language servers, databases, PDF u
 
 Always follow this exact sequence with `--json` output:
 
-1. `root doctor --json` — Check environment health
-2. `root plan install <package> --json` — Search nixpkgs
-3. `root install <package> --json` — Install with automatic snapshot
-4. `root verify <package> --json` — Verify binaries are executable
-5. `root rollback --last --json` — Revert if verification fails
+1. `root doctor --json` — Check environment health and detect drift before making changes (required)
+2. `root plan install <package> --json` — Search for package availability in nixpkgs before installing (required)
+3. `root install <package> --json` — Install the package via Nix with an automatic pre-install snapshot (required)
+4. `root verify <package> --json` — Verify every installed binary is executable and functional (required)
+5. `root rollback --last --json` — Revert to the previous snapshot if verification fails (optional)
 
 ## Restrictions
 
@@ -37,4 +37,4 @@ When a Root workspace exists for the repository, persist durable engineering sta
 - Continue elsewhere — `root resume --json`, `root handoff --to <agent> --json`
 - After interruption — `root recover --json`
 
-These are also available over MCP via `root mcp serve` (`continuity.resume`, `work.record_decision`, etc.); inspect with `root mcp status --json`. Record only durable, evidence-backed decisions and findings — never chain-of-thought or credentials (Root refuses obvious secrets).
+These are also available over MCP via `root mcp serve` (`get_resume`, `record_decision`, `get_workspace`, `record_finding`, `create_checkpoint`, `get_handoff`); inspect with `root mcp status --json`. Record only durable, evidence-backed decisions and findings — never chain-of-thought or credentials (Root refuses obvious secrets).

@@ -2,6 +2,10 @@
 
 **A persistent engineering environment for AI agents.**
 
+Unreleased work on 0.8.0 is not a public launch. See the [changelog](CHANGELOG.md).
+
+Unreleased MCP work queues install and rollback until `root approval approve`, fails closed on an invalid policy file, and treats the same-user token as a local trust boundary. See [CHANGELOG.md](CHANGELOG.md) and [MCP security](Docs/MCP/SECURITY.md).
+
 Start in Codex. Continue in Claude. Pick it up tomorrow. The work stays where you left it.
 
 Root installs developer tools from a `Rootfile`, pins them in `root.lock`, and keeps the work so another agent can resume. v0.8 adds an internal evaluation foundation; the v0.7 MCP interface for connectors, events, and fixtures is unchanged.
@@ -58,6 +62,16 @@ root workspace init
 root checkpoint create
 root resume --with codex
 root mcp serve
+```
+
+**Agent bootstrap.** Root is the machine: Nix, reproducible, one local MCP server. It is not the multiplayer room, and it does not scan the repo. These commands create the workspace and the local MCP entry. They do not request a root password, store credentials, or enable connector write tools. The installer can install to `~/.local/bin` without sudo. [Agent bootstrap](Docs/Onboarding/AGENT_BOOTSTRAP.md).
+
+```bash
+root init
+root agent list
+root setup --detect-agent
+root setup --detect-agent --apply
+root connect
 ```
 
 Every command accepts `--json`. `root --help` lists the rest. v0.4 through v0.8 are in [CHANGELOG.md](CHANGELOG.md).

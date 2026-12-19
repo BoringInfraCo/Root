@@ -509,4 +509,47 @@ mod tests {
         assert_eq!(report.findings[0].id, "root_find_24");
         assert_eq!(report.unresolved_work.len(), FINDING_CAP);
     }
+
+    #[test]
+    fn rendered_resume_includes_environment_and_drift() {
+        let snapshot = snapshot(
+            vec![decision("root_dec_1", STATUS_ACTIVE, "Tokens hashed")],
+            vec![finding("root_find_1", STATUS_ACTIVE, "Consumption fails")],
+            Vec::new(),
+        );
+        let report = build_report(
+            &workspace(),
+            &checkpoint(),
+            &snapshot,
+            &git(),
+            &environment(),
+            Path::new("/repo"),
+            &current_state(),
+        );
+        let text = crate::render_resume(&report);
+        assert!(text.starts_with("Root Resume\n"), "{text}");
+        assert!(text.contains("\nGoal\n  Implement invitations\n"), "{text}");
+        assert!(
+            text.contains(
+                "\nEnvironment\n  Root environment observed (Rootfile and root.lock present).\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\nDrift\n"), "{text}");
+        if report.drift.items.is_empty() {
+            assert!(text.contains("  None detected.\n"), "{text}");
+        } else {
+            for item in &report.drift.items {
+                assert!(
+                    text.contains(&format!("  [{}] {}\n", item.level, item.detail)),
+                    "{text}"
+                );
+            }
+        }
+        assert!(
+            text.contains("Suggestion (not verified): Investigate: Consumption fails"),
+            "{text}"
+        );
+        assert!(!text.contains("\nWorkspace\n"), "{text}");
+    }
 }

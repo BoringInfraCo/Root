@@ -12,5 +12,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 toml = "0.8"
+root-agent = { path = "../root-agent" }
 root-work = { path = "../root-work" }
 root-continuity = { path = "../root-continuity" }
+root-core = { path = "../root-core" }
+root-nix = { path = "../root-nix" }

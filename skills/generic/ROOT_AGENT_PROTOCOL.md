@@ -14,17 +14,13 @@ Root provides a deterministic, reversible, inspectable way to manage CLI tools o
 
 ## Safe Install Protocol
 
-When a task requires a system tool (CLI, runtime, language server, database, native dependency):
+When a task requires a system tool (CLI, runtime, language server, database, native dependency), follow these five steps. Rollback is optional.
 
-1. **Inspect**: Run `root doctor --json` to check current environment health
-2. **Check**: Verify if the tool already exists (e.g., `command -v pdftotext`)
-3. **Plan**: Run `root plan install <package> --json` to search for the package
-4. **Explain**: Summarize expected changes to the user
-5. **Install**: Run `root install <package> --json`
-6. **Verify**: Run `root verify <package> --json` to confirm binaries work
-7. **Proceed**: Continue with the original task
-8. **Rollback**: If verification fails, run `root rollback --last --json`
-9. **Summarize**: Report what changed, what stayed unchanged, and whether rollback is available
+1. **Doctor** (required): `root doctor --json` — Check environment health and detect drift before making changes.
+2. **Plan** (required): `root plan install <package> --json` — Search for package availability in nixpkgs before installing.
+3. **Install** (required): `root install <package> --json` — Install the package via Nix with an automatic pre-install snapshot.
+4. **Verify** (required): `root verify <package> --json` — Verify every installed binary is executable and functional.
+5. **Rollback** (optional): `root rollback --last --json` — Revert to the previous snapshot if verification fails.
 
 ## JSON Contract
 
@@ -81,6 +77,6 @@ Root persists engineering work independently of any agent session. When a Root w
 - Continue elsewhere — `root resume --json`, `root handoff --to <agent> --json`
 - After interruption — `root recover --json`
 
-The same operations are exposed over MCP by `root mcp serve` (`workspace.status`, `work.record_decision`, `work.record_finding`, `continuity.checkpoint`, `continuity.resume`, `continuity.handoff`); inspect with `root mcp status --json`.
+The same operations are exposed over MCP by `root mcp serve` (`get_workspace`, `record_decision`, `record_finding`, `create_checkpoint`, `get_resume`, `get_handoff`); inspect with `root mcp status --json`.
 
 Record decisions and findings only when they are durable and evidence-backed — not chain-of-thought. Never persist credentials; Root refuses obvious secrets.

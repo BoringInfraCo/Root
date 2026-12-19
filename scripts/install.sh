@@ -7,10 +7,14 @@ DRY_RUN=false
 ASSUME_YES=false
 BINARY_NAME="root"
 INSTALL_DIR="/usr/local/bin"
+PREFIX_SET=false
+SYSTEM_SET=false
+INSTALL_MODE=default
+USE_SUDO=false
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--version VERSION] [--dry-run]
+Usage: $(basename "$0") [--version VERSION] [--prefix DIR] [--system] [--dry-run] [--yes]
 
 Install Root — a deterministic package manager for developer CLI tools.
 
@@ -19,9 +23,15 @@ using the official Determinate Systems installer.
 
 Options:
   --version VERSION   Install a specific version (default: latest)
+  --prefix DIR        Install into DIR (created if missing; never uses sudo)
+  --system            Install into /usr/local/bin, using sudo if it is not writable
   --dry-run           Print what would be done without doing it
   --yes               Skip the Nix installation confirmation prompt
   -h, --help          Show this help message
+
+By default, Root installs to /usr/local/bin when that directory is writable.
+When it is not, Root installs to \$HOME/.local/bin (created mode 0755) without
+sudo. That directory must be on PATH.
 EOF
     exit 0
 }
@@ -31,7 +41,7 @@ while [ $# -gt 0 ]; do
         --version)
             if [ -z "${2:-}" ]; then
                 echo "Error: --version requires a version argument." >&2
-                echo "Usage: $(basename "$0") [--version VERSION] [--dry-run] [--yes]" >&2
+                echo "Usage: $(basename "$0") [--version VERSION] [--prefix DIR] [--system] [--dry-run] [--yes]" >&2
                 exit 1
             fi
             VERSION="$2"
@@ -45,12 +55,26 @@ while [ $# -gt 0 ]; do
             ASSUME_YES=true
             shift
             ;;
+        --prefix)
+            if [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                echo "Error: --prefix requires a directory argument." >&2
+                echo "Usage: $(basename "$0") [--version VERSION] [--prefix DIR] [--system] [--dry-run] [--yes]" >&2
+                exit 1
+            fi
+            INSTALL_DIR="$2"
+            PREFIX_SET=true
+            shift 2
+            ;;
+        --system)
+            SYSTEM_SET=true
+            shift
+            ;;
         -h|--help)
             usage
             ;;
         *)
             echo "Error: Unknown option: $1" >&2
-            echo "Usage: $(basename "$0") [--version VERSION] [--dry-run] [--yes]" >&2
+            echo "Usage: $(basename "$0") [--version VERSION] [--prefix DIR] [--system] [--dry-run] [--yes]" >&2
             exit 1
             ;;
     esac
@@ -280,17 +304,56 @@ install_root() {
         exit 1
     fi
 
-    SUDO=""
-    if [ ! -w "$INSTALL_DIR" ]; then
-        if command -v sudo >/dev/null 2>&1; then
-            echo "No write permission to ${INSTALL_DIR}. Using sudo..."
-            SUDO="sudo"
-        else
-            echo "Error: No write permission to ${INSTALL_DIR} and sudo not found." >&2
-            echo "Please run: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sudo sh" >&2
-            exit 1
-        fi
-    fi
+    case "$INSTALL_MODE" in
+        prefix)
+            if [ ! -d "$INSTALL_DIR" ]; then
+                if ! mkdir -p "$INSTALL_DIR"; then
+                    echo "Error: Could not create ${INSTALL_DIR}." >&2
+                    exit 1
+                fi
+            fi
+            if [ ! -w "$INSTALL_DIR" ]; then
+                echo "Error: No write permission to ${INSTALL_DIR}." >&2
+                exit 1
+            fi
+            SUDO=""
+            ;;
+        user)
+            if [ ! -d "$INSTALL_DIR" ]; then
+                if ! mkdir -p -m 0755 "$INSTALL_DIR"; then
+                    echo "Error: Could not create ${INSTALL_DIR}." >&2
+                    exit 1
+                fi
+                chmod 0755 "$INSTALL_DIR"
+            fi
+            if [ ! -w "$INSTALL_DIR" ]; then
+                echo "Error: No write permission to ${INSTALL_DIR}." >&2
+                exit 1
+            fi
+            echo "${INSTALL_DIR} must be on PATH."
+            SUDO=""
+            ;;
+        system)
+            SUDO=""
+            if [ ! -w "$INSTALL_DIR" ]; then
+                if command -v sudo >/dev/null 2>&1; then
+                    echo "No write permission to ${INSTALL_DIR}. Using sudo..."
+                    SUDO="sudo"
+                else
+                    echo "Error: No write permission to ${INSTALL_DIR} and sudo not found." >&2
+                    echo "Please run: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sudo sh" >&2
+                    exit 1
+                fi
+            fi
+            ;;
+        *)
+            SUDO=""
+            if [ ! -w "$INSTALL_DIR" ]; then
+                echo "Error: No write permission to ${INSTALL_DIR}." >&2
+                exit 1
+            fi
+            ;;
+    esac
 
     $SUDO cp "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
     $SUDO chmod 755 "${INSTALL_DIR}/${BINARY_NAME}"
@@ -328,10 +391,68 @@ run_doctor() {
 }
 
 # ------------------------------------------------------------------
+# Install directory selection
+# ------------------------------------------------------------------
+
+choose_install_dir() {
+    if [ "$PREFIX_SET" = true ] && [ "$SYSTEM_SET" = true ]; then
+        echo "Error: --prefix and --system cannot be used together." >&2
+        echo "Usage: $(basename "$0") [--version VERSION] [--prefix DIR] [--system] [--dry-run] [--yes]" >&2
+        exit 1
+    fi
+
+    USE_SUDO=false
+
+    if [ "$PREFIX_SET" = true ]; then
+        INSTALL_MODE=prefix
+        # install_root later cds into a temp directory, so a relative
+        # prefix must be anchored to the caller's working directory.
+        case "$INSTALL_DIR" in
+            "~")
+                INSTALL_DIR="${HOME}"
+                ;;
+            "~/"*)
+                INSTALL_DIR="${HOME}/${INSTALL_DIR#~/}"
+                ;;
+            /*)
+                ;;
+            *)
+                INSTALL_DIR="$(pwd)/${INSTALL_DIR}"
+                ;;
+        esac
+        return 0
+    fi
+
+    if [ "$SYSTEM_SET" = true ]; then
+        INSTALL_MODE=system
+        INSTALL_DIR="/usr/local/bin"
+        if [ ! -w "$INSTALL_DIR" ] && command -v sudo >/dev/null 2>&1; then
+            USE_SUDO=true
+        fi
+        return 0
+    fi
+
+    if [ -w "/usr/local/bin" ]; then
+        INSTALL_MODE=default
+        INSTALL_DIR="/usr/local/bin"
+        return 0
+    fi
+
+    if [ -z "${HOME:-}" ]; then
+        echo "Error: HOME is not set; cannot install to ~/.local/bin." >&2
+        exit 1
+    fi
+
+    INSTALL_MODE=user
+    INSTALL_DIR="${HOME}/.local/bin"
+}
+
+# ------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------
 
 detect_os_arch
+choose_install_dir
 
 if [ "$DRY_RUN" = true ]; then
     echo "=== Dry Run ==="
@@ -339,6 +460,12 @@ if [ "$DRY_RUN" = true ]; then
     echo "Version:        v${VERSION:-latest}"
     echo "OS/Arch:        ${ARCH}-${OS}"
     echo "Install path:   ${INSTALL_DIR}/${BINARY_NAME}"
+    if [ "$USE_SUDO" = true ]; then
+        echo "Would use sudo: yes"
+    fi
+    if [ "$INSTALL_MODE" = user ]; then
+        echo "PATH:           ${INSTALL_DIR} must be on PATH"
+    fi
     echo "================"
     exit 0
 fi

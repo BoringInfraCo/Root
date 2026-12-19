@@ -3,7 +3,7 @@ use root_nix::RealNixAdapter;
 use root_sandbox::RealSandboxProvider;
 use serde::Serialize;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 #[derive(Parser, Debug)]
@@ -22,14 +22,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize Root directory structure
+    /// Initialize a durable Root workspace inside the current Git repository
     Init {
-        /// Install Nix automatically if not detected
+        /// Also write the opt-in project pointer <repo>/.root/workspace.json
+        /// (workspace id + Root directory hint only; no work data, no secrets)
         #[arg(long)]
-        install_nix: bool,
-        /// Skip confirmation prompts (use with --install-nix)
-        #[arg(long)]
-        yes: bool,
+        write_pointer: bool,
     },
     /// Show the curated package catalog
     Catalog,
@@ -250,6 +248,27 @@ enum Commands {
         #[command(subcommand)]
         subcommand: AdaptersSubcommands,
     },
+    /// Detect installed coding agents and register Root's stdio MCP server.
+    ///
+    /// Without `--apply` this prints the agents that are present and the config
+    /// path that would be registered. It does not write. `--config-dir` wins,
+    /// then `ROOT_SETUP_CONFIG_DIR`. Otherwise each adapter uses its home path:
+    /// Codex `~/.codex/config.toml`, Claude `~/.claude/.mcp.json`, OpenCode
+    /// `~/.config/opencode/opencode.json` (`mcp.root`, type `local`, command
+    /// `["root", "mcp", "serve"]`).
+    Setup {
+        /// Detect supported agents. Required; setup does nothing else.
+        #[arg(long)]
+        detect_agent: bool,
+        /// Write the Root MCP server into each present agent's config
+        #[arg(long)]
+        apply: bool,
+        /// Directory for per-adapter config files. Tests pass this so the real home is not used.
+        #[arg(long, value_name = "DIR")]
+        config_dir: Option<PathBuf>,
+    },
+    /// Show local MCP status and how to start the stdio server
+    Connect,
 }
 
 #[derive(Subcommand, Debug)]
@@ -373,6 +392,8 @@ enum AgentBundleSubcommands {
 
 #[derive(Subcommand, Debug)]
 enum AgentSubcommands {
+    /// List supported coding agents and whether each binary is present
+    List,
     /// Read-only inspection of the canonical agent environment (no writes)
     Inspect {
         /// Agent id (codex, opencode, or claude)
@@ -466,6 +487,8 @@ enum AgentSubcommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Print the Root Safe Install Protocol
+    Protocol,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1597,6 +1620,180 @@ fn adapters_list() -> anyhow::Result<AdaptersListReport> {
     Ok(AdaptersListReport { adapters })
 }
 
+#[derive(Serialize)]
+struct SetupReport {
+    dry_run: bool,
+    agents: Vec<SetupAgentReport>,
+}
+
+#[derive(Serialize)]
+struct SetupAgentReport {
+    id: String,
+    present: bool,
+    version: Option<String>,
+    warnings: Vec<String>,
+    config_path: PathBuf,
+    unchanged: Option<bool>,
+}
+
+fn run_agent_setup(apply: bool, config_dir: Option<&Path>) -> anyhow::Result<SetupReport> {
+    let detected = adapters_list()?;
+    let mut agents = Vec::new();
+    for adapter in detected.adapters {
+        let config_path = adapter_setup_path(&adapter.adapter, config_dir)?;
+        let unchanged = if apply && adapter.present {
+            Some(root_adapters::register_mcp(&adapter.adapter, &config_path)?.unchanged)
+        } else {
+            None
+        };
+        agents.push(SetupAgentReport {
+            id: adapter.adapter,
+            present: adapter.present,
+            version: adapter.version,
+            warnings: adapter.warnings,
+            config_path,
+            unchanged,
+        });
+    }
+    Ok(SetupReport {
+        dry_run: !apply,
+        agents,
+    })
+}
+
+fn adapter_setup_path(adapter_id: &str, config_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = explicit_setup_dir(config_dir)? {
+        return match adapter_id {
+            "codex" => Ok(dir.join("codex").join("config.toml")),
+            "claude" => Ok(dir.join("claude").join(".mcp.json")),
+            "opencode" => opencode_config_file(&dir.join("opencode")),
+            other => anyhow::bail!("Unsupported adapter '{other}'."),
+        };
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not determine home directory. Pass --config-dir or set ROOT_SETUP_CONFIG_DIR."
+        )
+    })?;
+    let home = PathBuf::from(home);
+    match adapter_id {
+        "codex" => Ok(home.join(".codex").join("config.toml")),
+        "claude" => Ok(home.join(".claude").join(".mcp.json")),
+        "opencode" => opencode_config_file(&home.join(".config").join("opencode")),
+        other => anyhow::bail!("Unsupported adapter '{other}'."),
+    }
+}
+
+/// OpenCode prefers `opencode.json` over `opencode.jsonc`. Creating the JSON
+/// file while only JSONC exists would hide the live config, so setup refuses.
+fn opencode_config_file(dir: &Path) -> anyhow::Result<PathBuf> {
+    let json = dir.join("opencode.json");
+    let jsonc = dir.join("opencode.jsonc");
+    if !json.exists() && jsonc.is_file() {
+        anyhow::bail!(
+            "OpenCode config is {} and a new opencode.json would hide it. Root does not edit JSONC.",
+            jsonc.display()
+        );
+    }
+    Ok(json)
+}
+
+fn explicit_setup_dir(flag: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(dir) = flag {
+        return Ok(Some(dir.to_path_buf()));
+    }
+    match std::env::var("ROOT_SETUP_CONFIG_DIR") {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(PathBuf::from(value))),
+        _ => Ok(None),
+    }
+}
+
+fn format_agent_list(r: &AdaptersListReport) -> String {
+    let mut msg = String::from("Agents\n");
+    for adapter in &r.adapters {
+        msg.push_str(&format!(
+            "\n{}\n  present: {}\n",
+            root_adapters::display_name(&adapter.adapter),
+            adapter.present
+        ));
+        match &adapter.version {
+            Some(version) => msg.push_str(&format!("  version: {version}\n")),
+            None => msg.push_str("  version: (unknown)\n"),
+        }
+        if adapter.warnings.is_empty() {
+            msg.push_str("  warnings: (none)\n");
+        } else {
+            for warning in &adapter.warnings {
+                msg.push_str(&format!("  warning: {warning}\n"));
+            }
+        }
+    }
+    msg
+}
+
+fn format_setup(r: &SetupReport) -> String {
+    let mut msg = String::from("Agent setup\n");
+    for agent in &r.agents {
+        msg.push_str(&format!(
+            "\n{} ({})\n  present: {}\n",
+            root_adapters::display_name(&agent.id),
+            agent.id,
+            agent.present
+        ));
+        if let Some(version) = &agent.version {
+            msg.push_str(&format!("  version: {version}\n"));
+        }
+        for warning in &agent.warnings {
+            msg.push_str(&format!("  warning: {warning}\n"));
+        }
+        if agent.present {
+            if r.dry_run {
+                msg.push_str(&format!(
+                    "  would register: {}\n",
+                    agent.config_path.display()
+                ));
+            } else {
+                let state = if agent.unchanged == Some(true) {
+                    "unchanged"
+                } else {
+                    "registered"
+                };
+                msg.push_str(&format!(
+                    "  config: {} ({state})\n",
+                    agent.config_path.display()
+                ));
+            }
+        } else {
+            msg.push_str("  not registered\n");
+        }
+    }
+    if r.dry_run {
+        msg.push_str(
+            "\nDry run. No files written. Re-run with --apply to register present agents.\n",
+        );
+    }
+    msg
+}
+
+fn format_connect(r: &root_mcp::McpStatusReport) -> String {
+    let mut msg = format_mcp_status(r);
+    if r.workspace.is_none() {
+        msg.push_str("\nRun `root init` first.\n");
+    }
+    msg.push_str("\n`root mcp serve` starts the daemon.\n");
+    msg
+}
+
+fn annotate_missing_workspace(error: anyhow::Error) -> anyhow::Error {
+    let msg = error.to_string();
+    let lower = msg.to_lowercase();
+    if lower.contains("workspace") || lower.contains("not a git") || lower.contains("no root") {
+        anyhow::anyhow!("{msg}\n\nRun `root init` first.")
+    } else {
+        error
+    }
+}
+
 fn adapter_inspect(agent: &str) -> anyhow::Result<AdapterInspectReport> {
     Ok(AdapterInspectReport {
         detection: root_adapters::detect(agent)?,
@@ -1976,86 +2173,6 @@ fn environment_status_label(status: &str) -> &'static str {
     }
 }
 
-fn format_resume(r: &root_continuity::ResumeReport) -> String {
-    let mut msg = String::from("Root Resume\n");
-
-    msg.push_str("\nGoal\n");
-    match &r.goal {
-        Some(goal) => msg.push_str(&format!("  {}\n", goal.statement)),
-        None => msg.push_str("  (none)\n"),
-    }
-
-    msg.push_str("\nCheckpoint\n");
-    msg.push_str(&format!("  {}\n", r.checkpoint.id));
-    if let Some(message) = &r.checkpoint.message {
-        msg.push_str(&format!("  {}\n", message));
-    }
-
-    msg.push_str("\nCurrent state\n");
-    msg.push_str(&format!("  {}\n", r.current_state.summary));
-
-    if !r.findings.is_empty() {
-        msg.push_str("\nFindings\n");
-        for finding in &r.findings {
-            msg.push_str(&format!("  {}\n", finding.statement));
-        }
-        if r.findings_omitted > 0 {
-            msg.push_str(&format!(
-                "  ({} older findings omitted)\n",
-                r.findings_omitted
-            ));
-        }
-    }
-
-    if !r.decisions.is_empty() {
-        msg.push_str("\nDecisions\n");
-        for decision in &r.decisions {
-            msg.push_str(&format!("  {}\n", decision.statement));
-        }
-        if r.decisions_omitted > 0 {
-            msg.push_str(&format!(
-                "  ({} older decisions omitted)\n",
-                r.decisions_omitted
-            ));
-        }
-    }
-
-    if !r.artifacts.is_empty() {
-        msg.push_str("\nRelevant artifacts\n");
-        for artifact in &r.artifacts {
-            msg.push_str(&format!("  {}\n", artifact.uri));
-        }
-        if r.artifacts_omitted > 0 {
-            msg.push_str(&format!(
-                "  ({} older artifacts omitted)\n",
-                r.artifacts_omitted
-            ));
-        }
-    }
-
-    msg.push_str("\nEnvironment\n");
-    msg.push_str(&format!(
-        "  {}\n",
-        environment_status_label(&r.environment_state.status)
-    ));
-
-    msg.push_str("\nDrift\n");
-    if r.drift.items.is_empty() {
-        msg.push_str("  None detected.\n");
-    } else {
-        for item in &r.drift.items {
-            msg.push_str(&format!("  [{}] {}\n", item.level, item.detail));
-        }
-    }
-
-    msg.push_str("\nSuggested continuation\n");
-    for suggestion in &r.suggested_continuation {
-        msg.push_str(&format!("  Suggestion (not verified): {}\n", suggestion));
-    }
-
-    msg
-}
-
 #[derive(serde::Deserialize)]
 struct ResumePackageWorkspaceView {
     id: String,
@@ -2136,7 +2253,7 @@ fn resume_target_label(target: &str) -> String {
 }
 
 /// Render the harness-aware `resume --with` package: the seven observable
-/// steps followed by the same continuation sections as `format_resume`, plus
+/// steps followed by the same continuation sections as `render_resume`, plus
 /// the target `Instructions` and `Next` commands.
 fn format_resume_with(report: &root_continuity::ResumeWithReport) -> String {
     let label = resume_target_label(&report.target);
@@ -2801,67 +2918,12 @@ fn main() {
     let sandbox_provider = RealSandboxProvider::new();
 
     match cli.command {
-        Commands::Init { install_nix, yes } => {
-            let report = handle_structured(cli.json, root_core::init(&adapter), |r| {
-                let mut msg = String::from("Root initialized.\n");
-                msg.push_str(&format!("\n✓ Root directory created at {}", r.root_dir));
-                if r.nix_detected {
-                    msg.push_str("\n✓ Nix detected");
-                } else {
-                    msg.push_str("\n✗ Nix not detected");
-                }
-                if r.profile_ready {
-                    msg.push_str("\n✓ Root profile ready");
-                }
-                if r.snapshot_enabled {
-                    msg.push_str("\n✓ Snapshot system enabled");
-                }
-                if r.nix_detected {
-                    msg.push_str("\n\nRoot is ready.");
-                    msg.push_str("\n  Nix provides reproducible builds and package isolation.");
-                    msg.push_str("\n  Next steps:");
-                    msg.push_str("\n    root doctor           Check system health");
-                    msg.push_str("\n    root install ffmpeg   Install your first package");
-                    msg.push_str("\n    root history          View history");
-                    msg.push_str("\n    root verify ffmpeg    Verify package binaries");
-                    msg.push_str("\n    root rollback --last  Undo the install");
-                    msg.push_str("\n\n  Run `root catalog` to see all 42 supported packages.");
-                }
-                msg
+        Commands::Init { write_pointer } => {
+            let result = root_work::Repository::discover(&current_dir())
+                .and_then(|repository| root_work::workspace_init_with(&repository, write_pointer));
+            let _ = handle_structured(cli.json, result, |r| {
+                format_workspace_init(r, write_pointer)
             });
-
-            if let Some(mut report) = report {
-                if !report.nix_detected {
-                    if install_nix {
-                        if !cli.json {
-                            println!("Installing Nix...");
-                        }
-                        match root_core::install_nix(yes) {
-                            Ok(()) => {
-                                report.nix_detected = true;
-                                if !cli.json {
-                                    println!("✓ Nix installed successfully.");
-                                }
-                            }
-                            Err(e) => {
-                                let code = exit_code_for_error(&e);
-                                if cli.json {
-                                    print_json(&GenericOutput {
-                                        success: false,
-                                        message: format!("Failed to install Nix: {:?}", e),
-                                        raw_stderr: None,
-                                    });
-                                } else {
-                                    eprintln!("Error installing Nix: {}", e);
-                                }
-                                process::exit(code);
-                            }
-                        }
-                    } else if !cli.json {
-                        eprintln!("\nNix is required but was not found. Root uses Nix to build and isolate packages.\n\nTo install Nix, run:\n  root init --install-nix\n\nOr install Nix manually from:\n  https://nixos.org/download/\n\nAfter installing Nix, run:\n  root doctor   Check that everything works\n  root install ffmpeg    Install your first package");
-                    }
-                }
-            }
         }
         Commands::Catalog => {
             let output = root_core::catalog();
@@ -3883,6 +3945,9 @@ fn main() {
             }
         },
         Commands::Agent { subcommand } => match subcommand {
+            AgentSubcommands::List => {
+                let _ = handle_structured(cli.json, adapters_list(), format_agent_list);
+            }
             AgentSubcommands::Inspect { agent } => {
                 let _ = handle_agent_structured(
                     cli.json,
@@ -4180,6 +4245,14 @@ fn main() {
                     }
                 }
             }
+            AgentSubcommands::Protocol => {
+                let output = agent_protocol_output(cli.json);
+                if cli.json {
+                    println!("{output}");
+                } else {
+                    print!("{output}");
+                }
+            }
         },
         Commands::Workspace { subcommand } => match subcommand {
             WorkspaceSubcommands::Init { write_pointer } => {
@@ -4358,7 +4431,7 @@ fn main() {
                     let _ = handle_structured(
                         cli.json,
                         root_continuity::resume(&cwd, checkpoint.as_deref()),
-                        format_resume,
+                        root_continuity::render_resume,
                     );
                 }
                 Some(explicit) => {
@@ -4727,31 +4800,73 @@ fn main() {
         },
         Commands::Approval { subcommand } => match subcommand {
             ApprovalSubcommands::List => {
-                let _ =
-                    handle_structured(cli.json, root_mcp::connector::approval_list(), |items| {
-                        let mut msg = format!("Approvals ({})\n", items.len());
-                        for item in items {
+                let _ = handle_structured(
+                    cli.json,
+                    root_mcp::environment_intent::approval_index(),
+                    |report| {
+                        let count = report.connector.len() + report.environment.len();
+                        let mut msg = format!("Approvals ({count})\n");
+                        for item in &report.connector {
                             msg.push_str(&format!(
                                 "  {}  {}  {}  {}\n",
                                 item.id, item.tool, item.risk, item.status
                             ));
                         }
+                        for item in &report.environment {
+                            let package = item.package.as_deref().unwrap_or("-");
+                            msg.push_str(&format!(
+                                "  {}  {}  {}  {}\n",
+                                item.id,
+                                item.kind,
+                                package,
+                                item.status()
+                            ));
+                        }
                         msg
-                    });
+                    },
+                );
             }
             ApprovalSubcommands::Approve { id } => {
-                let _ = handle_structured(
-                    cli.json,
-                    root_mcp::connector::approval_decide(&id, true),
-                    |item| format!("Approved {}\n", item.id),
-                );
+                if id.starts_with("env_") {
+                    let _ = handle_structured(
+                        cli.json,
+                        root_mcp::environment_intent::approve(&id),
+                        |intent| {
+                            if intent.executed {
+                                format!("Executed {}\n", intent.id)
+                            } else {
+                                format!("Approved {}\n", intent.id)
+                            }
+                        },
+                    );
+                } else {
+                    let _ = handle_structured(
+                        cli.json,
+                        root_mcp::connector::approval_decide(&id, true),
+                        |item| format!("Approved {}\n", item.id),
+                    );
+                }
             }
             ApprovalSubcommands::Deny { id } => {
-                let _ = handle_structured(
-                    cli.json,
-                    root_mcp::connector::approval_decide(&id, false),
-                    |item| format!("Denied {}\n", item.id),
-                );
+                if id.starts_with("env_") {
+                    let _ = handle_structured(
+                        cli.json,
+                        root_mcp::environment_intent::deny(&id),
+                        |intent| {
+                            if intent.status() == "denied" {
+                                format!("Denied {}\n", intent.id)
+                            } else {
+                                format!("Intent {} is {}\n", intent.id, intent.status())
+                            }
+                        },
+                    );
+                } else {
+                    let _ = handle_structured(
+                        cli.json,
+                        root_mcp::connector::approval_decide(&id, false),
+                        |item| format!("Denied {}\n", item.id),
+                    );
+                }
             }
         },
         Commands::Capability { subcommand } => match subcommand {
@@ -4902,6 +5017,32 @@ fn main() {
                 );
             }
         },
+        Commands::Setup {
+            detect_agent,
+            apply,
+            config_dir,
+        } => {
+            if !detect_agent {
+                let err = anyhow::anyhow!("`root setup` requires --detect-agent");
+                let _ = handle_structured(cli.json, Err::<SetupReport, _>(err), format_setup);
+            } else {
+                let result = run_agent_setup(apply, config_dir.as_deref());
+                let _ = handle_structured(cli.json, result, format_setup);
+            }
+        }
+        Commands::Connect => {
+            let result = root_mcp::status().map_err(annotate_missing_workspace);
+            let _ = handle_structured(cli.json, result, format_connect);
+        }
+    }
+}
+
+fn agent_protocol_output(json: bool) -> String {
+    let protocol = root_agent::AgentProtocol::new();
+    if json {
+        protocol.to_json()
+    } else {
+        protocol.to_markdown()
     }
 }
 
@@ -5171,6 +5312,174 @@ mod tests {
             } => assert_eq!(name.as_deref(), Some("qwen3:8b")),
             other => panic!("expected models pull NAME, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn agent_protocol_command_renders_crate_protocol() {
+        let markdown = Cli::try_parse_from(["root", "agent", "protocol"]).unwrap();
+        assert!(!markdown.json);
+        match markdown.command {
+            Commands::Agent {
+                subcommand: AgentSubcommands::Protocol,
+            } => {}
+            other => panic!("expected agent protocol, got {:?}", other),
+        }
+
+        let json = Cli::try_parse_from(["root", "agent", "protocol", "--json"]).unwrap();
+        assert!(json.json);
+        match json.command {
+            Commands::Agent {
+                subcommand: AgentSubcommands::Protocol,
+            } => {}
+            other => panic!("expected agent protocol --json, got {:?}", other),
+        }
+
+        let protocol = root_agent::AgentProtocol::new();
+        assert_eq!(agent_protocol_output(false), protocol.to_markdown());
+        assert_eq!(agent_protocol_output(true), protocol.to_json());
+        let parsed: root_agent::AgentProtocol =
+            serde_json::from_str(&agent_protocol_output(true)).unwrap();
+        assert_eq!(parsed.name, protocol.name);
+        assert_eq!(parsed.version, protocol.version);
+    }
+
+    #[test]
+    fn parses_agent_list_init_setup_and_connect() {
+        let listed = Cli::try_parse_from(["root", "agent", "list"]).unwrap();
+        assert!(!listed.json);
+        match listed.command {
+            Commands::Agent {
+                subcommand: AgentSubcommands::List,
+            } => {}
+            other => panic!("expected agent list, got {:?}", other),
+        }
+
+        let listed_json = Cli::try_parse_from(["root", "agent", "list", "--json"]).unwrap();
+        assert!(listed_json.json);
+        match listed_json.command {
+            Commands::Agent {
+                subcommand: AgentSubcommands::List,
+            } => {}
+            other => panic!("expected agent list --json, got {:?}", other),
+        }
+
+        let init = Cli::try_parse_from(["root", "init"]).unwrap();
+        match init.command {
+            Commands::Init { write_pointer } => assert!(!write_pointer),
+            other => panic!("expected init, got {:?}", other),
+        }
+        let init_pointer = Cli::try_parse_from(["root", "init", "--write-pointer"]).unwrap();
+        match init_pointer.command {
+            Commands::Init { write_pointer } => assert!(write_pointer),
+            other => panic!("expected init --write-pointer, got {:?}", other),
+        }
+
+        let setup = Cli::try_parse_from(["root", "setup", "--detect-agent"]).unwrap();
+        match setup.command {
+            Commands::Setup {
+                detect_agent,
+                apply,
+                config_dir,
+            } => {
+                assert!(detect_agent);
+                assert!(!apply);
+                assert!(config_dir.is_none());
+            }
+            other => panic!("expected setup --detect-agent, got {:?}", other),
+        }
+        let setup_apply = Cli::try_parse_from([
+            "root",
+            "setup",
+            "--detect-agent",
+            "--apply",
+            "--config-dir",
+            "/tmp/root-setup-config",
+        ])
+        .unwrap();
+        match setup_apply.command {
+            Commands::Setup {
+                detect_agent,
+                apply,
+                config_dir,
+            } => {
+                assert!(detect_agent);
+                assert!(apply);
+                assert_eq!(config_dir.unwrap(), PathBuf::from("/tmp/root-setup-config"));
+            }
+            other => panic!("expected setup --apply, got {:?}", other),
+        }
+
+        let connect = Cli::try_parse_from(["root", "connect"]).unwrap();
+        match connect.command {
+            Commands::Connect => {}
+            other => panic!("expected connect, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn agent_list_setup_dry_run_stays_inside_config_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "root-setup-dry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dry = run_agent_setup(false, Some(&dir)).unwrap();
+        assert!(dry.dry_run);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(dry.agents.iter().any(|agent| agent.id == "opencode"));
+        for agent in &dry.agents {
+            assert!(
+                agent.config_path.starts_with(&dir),
+                "{}",
+                agent.config_path.display()
+            );
+            assert!(agent.unchanged.is_none());
+        }
+        let applied = run_agent_setup(true, Some(&dir)).unwrap();
+        assert!(!applied.dry_run);
+        for agent in &applied.agents {
+            assert!(agent.config_path.starts_with(&dir));
+            if agent.present {
+                assert!(agent.config_path.exists());
+                assert_eq!(agent.unchanged, Some(false));
+            } else {
+                assert!(!agent.config_path.exists());
+                assert!(agent.unchanged.is_none());
+            }
+        }
+        let again = run_agent_setup(true, Some(&dir)).unwrap();
+        for agent in &again.agents {
+            if agent.present {
+                assert_eq!(agent.unchanged, Some(true));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_refuses_to_hide_opencode_jsonc() {
+        let dir = std::env::temp_dir().join(format!(
+            "root-setup-jsonc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let opencode = dir.join("opencode");
+        std::fs::create_dir_all(&opencode).unwrap();
+        std::fs::write(opencode.join("opencode.jsonc"), "{}\n").unwrap();
+        let error = match run_agent_setup(true, Some(&dir)) {
+            Err(error) => error,
+            Ok(_) => panic!("setup wrote despite opencode.jsonc"),
+        };
+        assert!(error.to_string().contains("would hide it"), "{error}");
+        assert!(!opencode.join("opencode.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

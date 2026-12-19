@@ -3,13 +3,13 @@
 use crate::jsonrpc;
 use crate::policy::{self, Policy};
 use crate::protocol;
-use crate::session::ServerState;
+use crate::session::{ServerState, ToolView};
 use crate::tools::{self, ToolError};
 use anyhow::{Context, Result};
 use root_work::{Repository, WorkStore};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 #[derive(Debug, Serialize)]
 pub struct McpWorkspaceSummary {
@@ -31,6 +31,8 @@ enum DispatchError {
     InvalidParams(String),
     MethodNotFound(String),
     Internal(String),
+    SessionNotInitialized,
+    UnsupportedProtocol { requested: String },
 }
 
 /// Handle a single decoded JSON-RPC message. Returns `None` for notifications.
@@ -81,6 +83,20 @@ pub fn handle_message(state: &mut ServerState, message: Value) -> Option<Value> 
         Err(DispatchError::Internal(message)) => {
             jsonrpc::error(id, jsonrpc::INTERNAL_ERROR, message)
         }
+        Err(DispatchError::SessionNotInitialized) => jsonrpc::error(
+            id,
+            jsonrpc::SESSION_NOT_INITIALIZED,
+            "Session not initialized",
+        ),
+        Err(DispatchError::UnsupportedProtocol { requested }) => jsonrpc::error_with_data(
+            id,
+            jsonrpc::UNSUPPORTED_PROTOCOL_VERSION,
+            "Unsupported protocol version",
+            json!({
+                "supported": protocol::SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": requested,
+            }),
+        ),
     };
     Some(response)
 }
@@ -96,14 +112,128 @@ pub fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
 fn dispatch(state: &mut ServerState, method: &str, params: &Value) -> Result<Value, DispatchError> {
     match method {
         "initialize" => initialize(state, params),
-        "notifications/initialized" => Ok(Value::Null),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools::list()),
-        "tools/call" => call_tool(state, params),
-        other => Err(DispatchError::MethodNotFound(format!(
-            "Method not found: {other}"
-        ))),
+        "notifications/initialized" => {
+            gate(state, params, false)?;
+            Ok(Value::Null)
+        }
+        "ping" => {
+            gate(state, params, false)?;
+            Ok(json!({}))
+        }
+        "server/discover" => {
+            gate(state, params, false)?;
+            Ok(discover())
+        }
+        "tools/list" => {
+            gate(state, params, true)?;
+            let params_view =
+                tools::parse_list_params(params).map_err(DispatchError::InvalidParams)?;
+            let view = active_view(state).intersect(&params_view);
+            Ok(tools::list_for(&state.policy, &view))
+        }
+        "tools/call" => {
+            gate(state, params, true)?;
+            call_tool(state, params)
+        }
+        other => {
+            // An unsupported modern version is reported before "method not found"
+            // so the client can retry with a revision this server speaks.
+            gate(state, params, false)?;
+            Err(DispatchError::MethodNotFound(format!(
+                "Method not found: {other}"
+            )))
+        }
     }
+}
+
+/// Legacy methods that mutate or list tools require `initialize`. A modern
+/// request is accepted on its own `_meta` version and records provenance once.
+fn gate(
+    state: &mut ServerState,
+    params: &Value,
+    require_legacy_init: bool,
+) -> Result<(), DispatchError> {
+    match declared_modern(params)? {
+        Some(_) => ensure_modern_session(state, params),
+        None if require_legacy_init && !state.is_initialized() => {
+            Err(DispatchError::SessionNotInitialized)
+        }
+        None => Ok(()),
+    }
+}
+
+/// `Ok(None)` when the request is not modern. `Ok(Some)` when the modern
+/// revision is accepted. Unsupported modern revisions are an error.
+fn declared_modern(params: &Value) -> Result<Option<&'static str>, DispatchError> {
+    let Some(value) = params
+        .get("_meta")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get(protocol::META_PROTOCOL_VERSION))
+    else {
+        return Ok(None);
+    };
+    let requested = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match protocol::negotiate_modern(&requested) {
+        protocol::Negotiation::Accepted(version) => Ok(Some(version)),
+        protocol::Negotiation::Unsupported { requested } => {
+            Err(DispatchError::UnsupportedProtocol { requested })
+        }
+        protocol::Negotiation::CounterOffer(_) => {
+            Err(DispatchError::UnsupportedProtocol { requested })
+        }
+    }
+}
+
+fn ensure_modern_session(state: &mut ServerState, params: &Value) -> Result<(), DispatchError> {
+    if state.is_initialized() {
+        return Ok(());
+    }
+    let client = params
+        .get("_meta")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get(protocol::META_CLIENT_INFO))
+        .and_then(Value::as_object);
+    let name = client
+        .and_then(|client| client.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let version = client
+        .and_then(|client| client.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    remember_client(state, name, version, protocol::MODERN_PROTOCOL_VERSION);
+    state
+        .initialize(name.to_string(), name.to_string())
+        .map_err(|error| DispatchError::Internal(error.to_string()))
+}
+
+fn remember_client(state: &mut ServerState, name: &str, version: Option<String>, negotiated: &str) {
+    state.client_name = Some(name.to_string());
+    state.client_version = version;
+    state.protocol_version = Some(negotiated.to_string());
+}
+
+fn discover() -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": protocol::SUPPORTED_PROTOCOL_VERSIONS,
+        "capabilities": { "tools": {} },
+        "cacheScope": "public",
+        "ttlMs": 3_600_000,
+        "serverInfo": {
+            "name": protocol::SERVER_NAME,
+            "version": protocol::SERVER_VERSION,
+        },
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": protocol::SERVER_NAME,
+                "version": protocol::SERVER_VERSION,
+            }
+        },
+    })
 }
 
 fn initialize(state: &mut ServerState, params: &Value) -> Result<Value, DispatchError> {
@@ -111,26 +241,50 @@ fn initialize(state: &mut ServerState, params: &Value) -> Result<Value, Dispatch
     let requested = object
         .and_then(|object| object.get("protocolVersion"))
         .and_then(Value::as_str);
-    let client_name = object
+    let negotiated = match protocol::negotiate_initialize(requested) {
+        Ok(
+            protocol::Negotiation::Accepted(version) | protocol::Negotiation::CounterOffer(version),
+        ) => version,
+        Ok(protocol::Negotiation::Unsupported { requested }) => {
+            return Err(DispatchError::UnsupportedProtocol { requested });
+        }
+        Err(protocol::MissingProtocolVersion) => {
+            return Err(DispatchError::InvalidParams(
+                "initialize requires protocolVersion.".into(),
+            ));
+        }
+    };
+    let client = object
         .and_then(|object| object.get("clientInfo"))
-        .and_then(Value::as_object)
+        .and_then(Value::as_object);
+    let client_name = client
         .and_then(|client| client.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
+    let client_version = client
+        .and_then(|client| client.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    remember_client(state, &client_name, client_version, negotiated);
 
     state
         .initialize(client_name.clone(), client_name)
         .map_err(|error| DispatchError::Internal(error.to_string()))?;
 
     Ok(json!({
-        "protocolVersion": protocol::negotiate_protocol_version(requested),
+        "protocolVersion": negotiated,
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": protocol::SERVER_NAME,
             "version": protocol::SERVER_VERSION,
         },
+        "instructions": tools::instruction_text(&state.policy, &active_view(state)),
     }))
+}
+
+fn active_view(state: &ServerState) -> ToolView {
+    state.session_view.clone().intersect(&state.request_view)
 }
 
 fn call_tool(state: &mut ServerState, params: &Value) -> Result<Value, DispatchError> {
@@ -153,7 +307,13 @@ fn call_tool(state: &mut ServerState, params: &Value) -> Result<Value, DispatchE
         }
     };
 
+    let view = active_view(state);
     let Some(tool) = tools::find(&name) else {
+        if let Some(registered) = crate::registry::find(&name) {
+            if !tools::connector_allowed(&view, &registered.capability) {
+                return Ok(tool_error(format!("Tool '{name}' is not available.")));
+            }
+        }
         return match crate::connector::invoke(&name, &arguments) {
             Some(Ok(payload)) => Ok(tool_success(payload)),
             Some(Err(ToolError::Invalid(message))) => Ok(tool_error(message)),
@@ -163,6 +323,10 @@ fn call_tool(state: &mut ServerState, params: &Value) -> Result<Value, DispatchE
             ))),
         };
     };
+
+    if !tools::view_allows(&view, &tool) {
+        return Ok(tool_error(format!("Tool '{name}' is not available.")));
+    }
 
     if !state.policy.allowed(tool.capability) {
         return Ok(tool_error(format!(
@@ -178,13 +342,37 @@ fn call_tool(state: &mut ServerState, params: &Value) -> Result<Value, DispatchE
     }
 }
 
+const MAX_TOOL_TEXT_CHARS: usize = 24_000;
+
 fn tool_success(payload: Value) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    let mut payload = payload;
+    strip_null_fields(&mut payload);
+    let mut text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    if text.chars().count() > MAX_TOOL_TEXT_CHARS {
+        text = text.chars().take(MAX_TOOL_TEXT_CHARS).collect();
+    }
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": payload,
         "isError": false,
     })
+}
+
+fn strip_null_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, child| !child.is_null());
+            for child in map.values_mut() {
+                strip_null_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_null_fields(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn tool_error(message: impl Into<String>) -> Value {
@@ -213,13 +401,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Serve newline-delimited JSON-RPC 2.0 over stdin/stdout until EOF.
-pub fn run_stdio(state: &mut ServerState) -> Result<()> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    run_lines(state, stdin.lock().lines(), stdout.lock())
 }
 
 pub(crate) fn open_session(cwd: &std::path::Path) -> Result<ServerState> {
@@ -314,6 +495,36 @@ pub fn status() -> Result<McpStatusReport> {
             .into_iter()
             .map(|tool| tool.name)
             .collect(),
-        protocol_version: protocol::PROTOCOL_VERSION.to_string(),
+        protocol_version: protocol::MODERN_PROTOCOL_VERSION.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tool_payload {
+    use super::*;
+
+    #[test]
+    fn successful_tool_text_strips_nulls_and_caps_at_24_000_characters() {
+        let stripped =
+            tool_success(json!({"keep": 1, "drop": null, "nested": {"also": null, "stay": "ok"}}));
+        assert!(stripped["structuredContent"].get("drop").is_none());
+        assert!(stripped["structuredContent"]["nested"]
+            .get("also")
+            .is_none());
+        assert_eq!(stripped["structuredContent"]["nested"]["stay"], "ok");
+        assert!(!stripped["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("null"));
+
+        let capped = tool_success(json!({ "blob": "x".repeat(30_000) }));
+        assert_eq!(
+            capped["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_TOOL_TEXT_CHARS
+        );
+    }
 }

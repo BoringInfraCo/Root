@@ -202,7 +202,7 @@ fn codex_state_reaches_claude_without_copying_a_transcript() {
 
         let decision = codex.call(
             2,
-            "work.record_decision",
+            "record_decision",
             serde_json::json!({
                 "statement": "Invitations expire after 24h",
                 "rationale": "security",
@@ -212,7 +212,7 @@ fn codex_state_reaches_claude_without_copying_a_transcript() {
 
         let finding = codex.call(
             3,
-            "work.record_finding",
+            "record_finding",
             serde_json::json!({
                 "statement": "Invite consumption fails inside the membership transaction",
                 "evidence_ref": "integration test output",
@@ -222,7 +222,7 @@ fn codex_state_reaches_claude_without_copying_a_transcript() {
 
         let checkpoint = codex.call(
             4,
-            "continuity.checkpoint",
+            "create_checkpoint",
             serde_json::json!({ "message": "Endpoint implemented; transaction test failing" }),
         );
         assert_eq!(checkpoint["isError"], false);
@@ -237,7 +237,7 @@ fn codex_state_reaches_claude_without_copying_a_transcript() {
     let init = claude.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "root");
 
-    let resume = claude.call(2, "continuity.resume", serde_json::json!({}));
+    let resume = claude.call(2, "get_resume", serde_json::json!({}));
     assert_eq!(resume["isError"], false);
     let resume = &resume["structuredContent"]["resume"];
     assert_eq!(
@@ -256,11 +256,7 @@ fn codex_state_reaches_claude_without_copying_a_transcript() {
         "Invite consumption fails inside the membership transaction"
     );
 
-    let handoff = claude.call(
-        3,
-        "continuity.handoff",
-        serde_json::json!({ "to": "claude" }),
-    );
+    let handoff = claude.call(3, "get_handoff", serde_json::json!({ "to": "claude" }));
     assert_eq!(handoff["isError"], false);
     let rendered = handoff["structuredContent"]["rendered"]
         .as_str()
@@ -298,11 +294,7 @@ fn mcp_resume_with_returns_steps() {
     let mut server = Server::start(&fixture, "claude");
     server.initialize();
 
-    let resume = server.call(
-        2,
-        "continuity.resume",
-        serde_json::json!({ "with": "claude" }),
-    );
+    let resume = server.call(2, "get_resume", serde_json::json!({ "with": "claude" }));
     assert_eq!(resume["isError"], false, "{resume}");
     let structured = &resume["structuredContent"];
     assert_eq!(structured["target"], "claude");
@@ -311,11 +303,7 @@ fn mcp_resume_with_returns_steps() {
     assert_eq!(structured["steps"][6]["name"], "launch continuation");
     assert!(structured["package"].is_object());
 
-    let unknown = server.call(
-        3,
-        "continuity.resume",
-        serde_json::json!({ "with": "gemini" }),
-    );
+    let unknown = server.call(3, "get_resume", serde_json::json!({ "with": "gemini" }));
     assert_eq!(unknown["isError"], true, "{unknown}");
     assert!(unknown["content"][0]["text"]
         .as_str()
@@ -323,7 +311,7 @@ fn mcp_resume_with_returns_steps() {
         .contains("Unsupported --with target"));
 
     // No `with`: unchanged v0.5 shape (resume + rendered), no `steps`/`package`.
-    let legacy = server.call(4, "continuity.resume", serde_json::json!({}));
+    let legacy = server.call(4, "get_resume", serde_json::json!({}));
     assert_eq!(legacy["isError"], false);
     let structured = &legacy["structuredContent"];
     assert!(structured.get("steps").is_none());

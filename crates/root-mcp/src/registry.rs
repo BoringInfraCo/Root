@@ -35,17 +35,11 @@ pub fn require(name: &str) -> anyhow::Result<RegisteredCapability> {
 
 fn register(tool: ToolDef) -> RegisteredCapability {
     RegisteredCapability {
-        namespace: namespace_of(tool.name).to_string(),
+        namespace: tool.toolset.to_string(),
         name: tool.name.to_string(),
         capability: tool.capability.to_string(),
         description: tool.description.to_string(),
     }
-}
-
-fn namespace_of(name: &str) -> &str {
-    name.split_once('.')
-        .map(|(namespace, _)| namespace)
-        .unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -55,21 +49,35 @@ mod tests {
     #[test]
     fn builtin_tools_are_namespaced_and_unique() {
         let tools = registered();
-        assert!(tools.len() >= 13);
+        assert!(tools.len() >= 16);
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
         let mut unique = names.clone();
         unique.dedup();
         assert_eq!(names, unique);
         assert!(tools.iter().any(|tool| {
-            tool.name == "work.record_decision"
+            tool.name == "record_decision"
                 && tool.namespace == "work"
                 && tool.capability == "record"
         }));
-        assert!(tools.iter().any(|tool| tool.namespace == "continuity"));
-        assert!(tools.iter().any(|tool| tool.namespace == "environment"));
         assert!(tools
             .iter()
-            .all(|tool| tool.name.starts_with(&format!("{}.", tool.namespace))));
+            .any(|tool| tool.name == "get_resume" && tool.namespace == "continuity"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "get_environment" && tool.namespace == "environment"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "get_agent" && tool.namespace == "agent"));
+        assert!(tools.iter().all(|tool| {
+            if tool.name.contains('.') {
+                tool.name.starts_with(&format!("{}.", tool.namespace))
+            } else {
+                matches!(
+                    tool.namespace.as_str(),
+                    "work" | "continuity" | "environment" | "agent"
+                )
+            }
+        }));
     }
 }

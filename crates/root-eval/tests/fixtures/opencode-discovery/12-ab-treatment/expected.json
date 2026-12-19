@@ -92,14 +92,14 @@
             "source": "opencode-config-dir",
             "file": "treatment-added/project/.opencode/skill/root/SKILL.md",
             "token": "project:.opencode/skill/root/SKILL.md",
-            "sha256": "sha256:51297a76e3afb5949596f9c3a605c4f9dc80cb3a48bcc3a78735f0615e581a46",
+            "sha256": "sha256:91361cd5e0d84697fb1463f2aca86ea6c1590f291b5aec390c72ab8ef67218b1",
             "ambiguous": false
           }
         ],
         "discovery_errors": [],
         "discovery_warnings": [],
         "reproducible": true,
-        "manifest_sha256": "sha256:0de1e97e330745275c704cf4cb193561ba1b50bc41744dbf597e24bbf6ad3449"
+        "manifest_sha256": "sha256:75bf66829f72e0c6bcae5a29afa9344f363f0fdbdf289246d1cb61072847afa4"
       }
     },
     {
@@ -154,14 +154,14 @@
             "source": "opencode-config-dir",
             "file": "treatment-extra/project/.opencode/skill/root/SKILL.md",
             "token": "project:.opencode/skill/root/SKILL.md",
-            "sha256": "sha256:51297a76e3afb5949596f9c3a605c4f9dc80cb3a48bcc3a78735f0615e581a46",
+            "sha256": "sha256:91361cd5e0d84697fb1463f2aca86ea6c1590f291b5aec390c72ab8ef67218b1",
             "ambiguous": false
           }
         ],
         "discovery_errors": [],
         "discovery_warnings": [],
         "reproducible": true,
-        "manifest_sha256": "sha256:54f621dc93b4570ac6d218214a9d62d339d3dec3e714f906e581009d46b775db"
+        "manifest_sha256": "sha256:b62130881386f52d261aa5bca27e9a77d593ceb4534422d414979f9c5e9ee948"
       }
     },
     {
